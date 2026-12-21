@@ -1,0 +1,29 @@
+# Python / environments
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+dist/
+build/
+
+# Large DFT / Wannier90 artifacts (keep small fixtures if needed)
+*.chk
+*.amn
+*.mmn
+*.eig
+*.wout
+*.bxsf
+*.xsf
+*.cube
+UNK*
+WAVECAR
+CHGCAR
+OUTCAR
+vasprun.xml
+
+# OS / editor
+*~
+.#*
+\#*\#
+.DS_Store
