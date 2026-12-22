@@ -1,0 +1,1564 @@
+"""Wannier90 I/O parsers and tight-binding Hamiltonian loaders.
+
+All physical quantities returned by this module are normalized to canonical
+units unless explicitly documented otherwise:
+
+- Lengths (lattice vectors, atomic Cartesian coordinates, Wannier centres): **Å**
+- Reciprocal-space vectors (Wannier90 :math:`2\\pi` convention): **Å^-1**
+- Wannier spreads and spread decompositions (:math:`\\Omega_I, \\Omega_D, \\Omega_{OD}, \\Omega_{\\text{Total}}`): **Å^2**
+- Unit-cell volume: **Å^3**
+- Energies and tight-binding hoppings: **eV**
+
+Any Bohr-based values encountered in Wannier90 ``seedname.wout`` files are
+converted automatically using CODATA ``BOHR_TO_ANG = 0.529177210903`` Å/Bohr.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import re
+import sys
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TextIO
+
+import numpy as np
+
+# ---------------------------------------------------------------------------
+# Physical unit conversion constants (CODATA 2018)
+# ---------------------------------------------------------------------------
+
+BOHR_TO_ANG: float = 0.529177210903
+"""Conversion factor from Bohr radii to Angstroms (Å / Bohr)."""
+
+HARTREE_TO_EV: float = 27.211386245988
+"""Conversion factor from Hartree to electron-volts (eV / Ha)."""
+
+# Floating-point token pattern supporting optional sign and Fortran D/d exponents.
+_FLOAT_RE: str = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eEdD][+-]?\d+)?"
+
+_DEFAULT_LOGGER_NAME = "qm_wannier.io"
+
+
+# ---------------------------------------------------------------------------
+# Exceptions
+# ---------------------------------------------------------------------------
+
+
+class QMWannierIOError(Exception):
+    """Base exception for all I/O and parsing errors in ``qm_wannier.io``."""
+
+
+class WoutParseError(QMWannierIOError):
+    """Raised when parsing ``seedname.wout`` fails in strict mode or fatally."""
+
+
+class WoutConflictError(WoutParseError):
+    """Raised when multiple ``.wout`` files describe different physical systems."""
+
+
+class HRDatParseError(QMWannierIOError):
+    """Raised when ``seedname_hr.dat`` is malformed, truncated, or inconsistent."""
+
+
+# ---------------------------------------------------------------------------
+# Logging and CLI verbosity helpers (-q / default / -v / -vv)
+# ---------------------------------------------------------------------------
+
+
+def resolve_log_level(verbosity: int = 0) -> int:
+    """Map an integer verbosity level to a standard ``logging`` level.
+
+    Mapping:
+        - ``verbosity < 0`` (``-q``): ``logging.ERROR``
+        - ``verbosity == 0`` (default): ``logging.WARNING``
+        - ``verbosity == 1`` (``-v``): ``logging.INFO``
+        - ``verbosity >= 2`` (``-vv``): ``logging.DEBUG``
+    """
+    if verbosity < 0:
+        return logging.ERROR
+    if verbosity == 0:
+        return logging.WARNING
+    if verbosity == 1:
+        return logging.INFO
+    return logging.DEBUG
+
+
+def configure_logging(
+    verbosity: int = 0,
+    *,
+    logger: logging.Logger | None = None,
+    stream: TextIO | None = None,
+) -> logging.Logger:
+    """Configure a logger according to ``-q`` / default / ``-v`` / ``-vv``.
+
+    If ``logger`` is omitted, configures the ``qm_wannier.io`` module logger.
+    Existing stream handlers owned by this helper are updated in-place rather
+    than duplicated across repeated calls.
+    """
+    target = logger if logger is not None else logging.getLogger(_DEFAULT_LOGGER_NAME)
+    level = resolve_log_level(verbosity)
+    target.setLevel(level)
+
+    fmt = logging.Formatter("%(levelname)s [%(name)s] %(message)s")
+    managed_handler: logging.StreamHandler | None = None
+    for handler in target.handlers:
+        if getattr(handler, "_qm_wannier_managed", False):
+            managed_handler = handler  # type: ignore[assignment]
+            break
+
+    if managed_handler is None:
+        if not target.handlers:
+            managed_handler = logging.StreamHandler(stream if stream is not None else sys.stderr)
+            managed_handler._qm_wannier_managed = True  # type: ignore[attr-defined]
+            managed_handler.setFormatter(fmt)
+            target.addHandler(managed_handler)
+    else:
+        if stream is not None:
+            managed_handler.setStream(stream)
+        managed_handler.setFormatter(fmt)
+
+    for handler in target.handlers:
+        if getattr(handler, "_qm_wannier_managed", False):
+            handler.setLevel(level)
+
+    return target
+
+
+def add_verbosity_args(parser: argparse.ArgumentParser) -> None:
+    """Add standard mutually exclusive ``-q`` / ``-v`` / ``-vv`` flags."""
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Suppress warnings and informational output (ERROR level only).",
+    )
+    group.add_argument(
+        "-v",
+        "--verbose",
+        action="count",
+        default=0,
+        help="Increase diagnostic verbosity (-v for INFO, -vv for DEBUG).",
+    )
+
+
+def verbosity_from_args(args: argparse.Namespace) -> int:
+    """Extract the signed verbosity integer from parsed CLI arguments."""
+    if getattr(args, "quiet", False):
+        return -1
+    return int(getattr(args, "verbose", 0))
+
+
+def _parse_float(token: str) -> float:
+    """Parse a float token, normalizing Fortran ``D``/``d`` exponent notation."""
+    return float(token.replace("D", "E").replace("d", "e"))
+
+
+def _length_scale(unit: str) -> float:
+    """Return multiplicative factor to convert ``unit`` to Angstroms (Å)."""
+    normalized = unit.strip().lower()
+    if normalized == "ang":
+        return 1.0
+    if normalized == "bohr":
+        return BOHR_TO_ANG
+    raise WoutParseError(f"Unsupported Wannier90 length unit: {unit!r}")
+
+
+# ---------------------------------------------------------------------------
+# Data containers
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class AtomSite:
+    """Single atomic site parsed from ``seedname.wout``.
+
+    Attributes:
+        symbol: Chemical element / site label (e.g., ``"Mo"``, ``"S"``).
+        index: 1-based index within the species as reported by Wannier90.
+        frac_coords: Fractional direct-lattice coordinates, shape ``(3,)``.
+        cart_coords: Cartesian coordinates in **Å**, shape ``(3,)``.
+    """
+
+    symbol: str
+    index: int
+    frac_coords: np.ndarray
+    cart_coords: np.ndarray
+
+
+@dataclass
+class WoutData:
+    """Structured data parsed from a Wannier90 ``seedname.wout`` file.
+
+    All dimensional fields are normalized to Angstrom-based units:
+
+    - ``lattice_vectors``: shape ``(3, 3)``, rows are :math:`\\mathbf{a}_1, \\mathbf{a}_2, \\mathbf{a}_3` in **Å**.
+    - ``reciprocal_vectors``: shape ``(3, 3)``, rows are :math:`\\mathbf{b}_1, \\mathbf{b}_2, \\mathbf{b}_3` in **Å^-1**
+      using Wannier90's :math:`\\mathbf{a}_i \\cdot \\mathbf{b}_j = 2\\pi \\delta_{ij}` convention.
+    - ``cell_volume``: unit-cell volume in **Å^3**.
+    - ``atoms``: list of :class:`AtomSite` with ``cart_coords`` in **Å**.
+    - ``initial_wannier_centres`` / ``wannier_centres``: shape ``(num_wann, 3)`` in **Å**.
+    - ``initial_wannier_spreads`` / ``wannier_spreads``: shape ``(num_wann,)`` in **Å^2**.
+    - ``omega_i``, ``omega_d``, ``omega_od``, ``omega_total``: spread components in **Å^2**.
+    """
+
+    source: Path | None = None
+    length_unit: str = "Ang"
+    source_length_unit: str = "Ang"
+    num_wann: int | None = None
+    num_bands: int | None = None
+    mp_grid: tuple[int, int, int] | None = None
+    num_kpts: int | None = None
+    lattice_vectors: np.ndarray | None = None
+    reciprocal_vectors: np.ndarray | None = None
+    cell_volume: float | None = None
+    atoms: list[AtomSite] = field(default_factory=list)
+    initial_wannier_centres: np.ndarray | None = None
+    initial_wannier_spreads: np.ndarray | None = None
+    wannier_centres: np.ndarray | None = None
+    wannier_spreads: np.ndarray | None = None
+    omega_i: float | None = None
+    omega_d: float | None = None
+    omega_od: float | None = None
+    omega_total: float | None = None
+    converged_disentanglement: bool | None = None
+    converged_wannierise: bool | None = None
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class HRData:
+    """Real-space tight-binding Hamiltonian loaded from ``seedname_hr.dat``.
+
+    Attributes:
+        header: First comment/timestamp line of ``seedname_hr.dat``.
+        num_wann: Number of Wannier functions :math:`N_W`.
+        nrpts: Number of Wigner-Seitz lattice vectors :math:`N_R`.
+        r_vectors: Integer lattice vectors :math:`\\mathbf{R} = (R_1, R_2, R_3)`,
+            shape ``(nrpts, 3)``, dtype ``int64``.
+        degeneracies: Wigner-Seitz degeneracies :math:`g(\\mathbf{R}) \\ge 1`,
+            shape ``(nrpts,)``, dtype ``int64``.
+        hoppings: Complex Hamiltonian matrices :math:`H_{mn}(\\mathbf{R})` in **eV**,
+            shape ``(nrpts, num_wann, num_wann)``, dtype ``complex128``.
+            **Important:** When ``degeneracy_applied`` is ``True`` (the default
+            from :func:`read_hr_dat`), ``hoppings`` has already been divided by
+            ``degeneracies[:, None, None]``, i.e. it stores
+            :math:`H_{mn}(\\mathbf{R}) / g(\\mathbf{R})` ready for direct Fourier
+            summation :math:`H_{mn}(\\mathbf{k}) = \\sum_{\\mathbf{R}} \\text{hoppings}[\\mathbf{R}, m, n] e^{i\\mathbf{k}\\cdot\\mathbf{R}}`.
+        degeneracy_applied: Whether ``hoppings`` has been divided by
+            ``degeneracies`` upon loading.
+        source: Source file path if loaded from disk.
+        unit: Energy unit string (always ``"eV"``).
+    """
+
+    header: str
+    num_wann: int
+    nrpts: int
+    r_vectors: np.ndarray
+    degeneracies: np.ndarray
+    hoppings: np.ndarray
+    degeneracy_applied: bool = True
+    source: Path | None = None
+    unit: str = "eV"
+
+    @property
+    def raw_hoppings(self) -> np.ndarray:
+        """Return un-divided :math:`H_{mn}(\\mathbf{R})` in **eV** (multiplies back by ``degeneracies`` if applied)."""
+        if self.degeneracy_applied:
+            return self.hoppings * self.degeneracies[:, np.newaxis, np.newaxis]
+        return self.hoppings
+
+    @property
+    def weighted_hoppings(self) -> np.ndarray:
+        """Return degeneracy-weighted :math:`H_{mn}(\\mathbf{R}) / g(\\mathbf{R})` in **eV**."""
+        if self.degeneracy_applied:
+            return self.hoppings
+        return self.hoppings / self.degeneracies[:, np.newaxis, np.newaxis]
+
+    @property
+    def r_zero_index(self) -> int | None:
+        """Return index of :math:`\\mathbf{R} = (0, 0, 0)`, or ``None`` if absent."""
+        matches = np.flatnonzero(np.all(self.r_vectors == 0, axis=1))
+        if matches.size == 0:
+            return None
+        return int(matches[0])
+
+    def max_hermiticity_error(self) -> float:
+        """Compute :math:`\\max_{\\mathbf{R}} \\| H(\\mathbf{R}) - H(-\\mathbf{R})^\\dagger \\|_\\infty` in **eV**.
+
+        Returns ``float("inf")`` if any :math:`\\mathbf{R}` lacks a matching
+        :math:`-\\mathbf{R}` partner in ``r_vectors``. Uses the stored
+        ``hoppings`` array directly (which respects Hermiticity identically
+        whether or not degeneracy weights are applied, provided
+        :math:`g(\\mathbf{R}) = g(-\\mathbf{R})`).
+        """
+        r_index: dict[tuple[int, int, int], int] = {
+            (int(r[0]), int(r[1]), int(r[2])): idx
+            for idx, r in enumerate(self.r_vectors)
+        }
+        max_err = 0.0
+        for idx, r in enumerate(self.r_vectors):
+            neg_key = (-int(r[0]), -int(r[1]), -int(r[2]))
+            neg_idx = r_index.get(neg_key)
+            if neg_idx is None:
+                return float("inf")
+            diff = np.max(np.abs(self.hoppings[idx] - self.hoppings[neg_idx].conj().T))
+            if diff > max_err:
+                max_err = float(diff)
+        return max_err
+
+
+# ---------------------------------------------------------------------------
+# WoutParser (Two-stage regex matching/parsing)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _RegexRule:
+    """Two-stage regex rule: Stage-1 fast trigger + Stage-2 strict parser."""
+
+    name: str
+    match_re: re.Pattern[str]
+    parse_re: re.Pattern[str]
+
+
+class WoutParser:
+    """Defensive Wannier90 ``seedname.wout`` parser using two-stage regexes.
+
+    Architecture:
+        - **Stage 1 (Trigger):** Fast, permissive regexes detect lines of
+          interest (e.g., ``Lattice Vectors``, ``a_1``, ``WF centre and spread``).
+        - **Stage 2 (Extract):** Strict named-group regexes parse values only on
+          lines that passed Stage 1.
+
+    If Stage 1 matches a line but Stage 2 fails, the parser never silently drops
+    the line: in loose mode (``strict=False``, default) it logs a ``WARNING``
+    with the line number and raw text and appends a message to
+    ``WoutData.warnings``; in strict mode (``strict=True``) it raises
+    :class:`WoutParseError`.
+
+    All length-dependent outputs are normalized to Angstrom-based units
+    (Å, Å^-1, Å^2, Å^3).
+    """
+
+    # Stage 1 (trigger) and Stage 2 (strict parse) rules.
+    _RULE_LENGTH_UNIT = _RegexRule(
+        name="length_unit",
+        match_re=re.compile(r"\bLength Unit\b", re.IGNORECASE),
+        parse_re=re.compile(
+            r"\bLength Unit\s*:\s*(?P<unit>Ang|Bohr)\b", re.IGNORECASE
+        ),
+    )
+    _RULE_NUM_WANN = _RegexRule(
+        name="num_wann",
+        match_re=re.compile(r"Number of Wannier Functions"),
+        parse_re=re.compile(r"Number of Wannier Functions\s*:\s*(?P<value>\d+)"),
+    )
+    _RULE_NUM_BANDS = _RegexRule(
+        name="num_bands",
+        match_re=re.compile(r"Number of input Bloch states"),
+        parse_re=re.compile(r"Number of input Bloch states\s*:\s*(?P<value>\d+)"),
+    )
+    _RULE_MP_GRID = _RegexRule(
+        name="mp_grid",
+        match_re=re.compile(r"\bGrid size\s*="),
+        parse_re=re.compile(
+            r"\bGrid size\s*=\s*(?P<nk1>\d+)\s*x\s*(?P<nk2>\d+)\s*x\s*(?P<nk3>\d+)"
+        ),
+    )
+    _RULE_NUM_KPTS = _RegexRule(
+        name="num_kpts",
+        match_re=re.compile(r"\b(?:Total points|Number of k-points)\s*="),
+        parse_re=re.compile(
+            r"\b(?:Total points|Number of k-points)\s*=\s*(?P<value>\d+)"
+        ),
+    )
+    _RULE_LATTICE_HEADER = _RegexRule(
+        name="lattice_header",
+        match_re=re.compile(r"\bLattice Vectors\b"),
+        parse_re=re.compile(r"\bLattice Vectors\s*\((?P<unit>Ang|Bohr)\)", re.IGNORECASE),
+    )
+    _RULE_LATTICE_VEC = _RegexRule(
+        name="lattice_vector",
+        match_re=re.compile(r"^\s*a_[123]\b"),
+        parse_re=re.compile(
+            rf"^\s*a_(?P<idx>[123])\s+(?P<x>{_FLOAT_RE})\s+(?P<y>{_FLOAT_RE})\s+(?P<z>{_FLOAT_RE})\s*$"
+        ),
+    )
+    _RULE_CELL_VOLUME = _RegexRule(
+        name="cell_volume",
+        match_re=re.compile(r"\bUnit Cell Volume\b"),
+        parse_re=re.compile(
+            rf"\bUnit Cell Volume\s*:\s*(?P<vol>{_FLOAT_RE})(?:\s*\((?P<unit>Ang|Bohr)\^3\))?",
+            re.IGNORECASE,
+        ),
+    )
+    _RULE_RECIP_HEADER = _RegexRule(
+        name="reciprocal_header",
+        match_re=re.compile(r"\bReciprocal-Space Vectors\b"),
+        parse_re=re.compile(
+            r"\bReciprocal-Space Vectors\s*\((?P<unit>Ang|Bohr)\^-1\)", re.IGNORECASE
+        ),
+    )
+    _RULE_RECIP_VEC = _RegexRule(
+        name="reciprocal_vector",
+        match_re=re.compile(r"^\s*b_[123]\b"),
+        parse_re=re.compile(
+            rf"^\s*b_(?P<idx>[123])\s+(?P<x>{_FLOAT_RE})\s+(?P<y>{_FLOAT_RE})\s+(?P<z>{_FLOAT_RE})\s*$"
+        ),
+    )
+    _RULE_ATOM_HEADER = _RegexRule(
+        name="atom_table_header",
+        match_re=re.compile(r"\|\s*Site\s+Fractional Coordinate"),
+        parse_re=re.compile(
+            r"\|\s*Site\s+Fractional Coordinate\s+Cartesian Coordinate\s*\((?P<unit>Ang|Bohr)\)",
+            re.IGNORECASE,
+        ),
+    )
+    _RULE_ATOM_ROW = _RegexRule(
+        name="atom_site",
+        match_re=re.compile(r"^\s*\|(?!\s*[-+])"),
+        parse_re=re.compile(
+            rf"^\s*\|\s*(?P<symbol>[A-Za-z][A-Za-z0-9_]*)\s+(?P<index>\d+)\s+"
+            rf"(?P<fx>{_FLOAT_RE})\s+(?P<fy>{_FLOAT_RE})\s+(?P<fz>{_FLOAT_RE})\s*\|\s*"
+            rf"(?P<cx>{_FLOAT_RE})\s+(?P<cy>{_FLOAT_RE})\s+(?P<cz>{_FLOAT_RE})\s*\|\s*$"
+        ),
+    )
+    _RULE_WF_CENTRE = _RegexRule(
+        name="wf_centre_and_spread",
+        match_re=re.compile(r"WF centre and spread"),
+        parse_re=re.compile(
+            rf"WF centre and spread\s+(?P<idx>\d+)\s*\(\s*"
+            rf"(?P<x>{_FLOAT_RE})\s*,\s*(?P<y>{_FLOAT_RE})\s*,\s*(?P<z>{_FLOAT_RE})\s*\)\s+"
+            rf"(?P<spread>{_FLOAT_RE})"
+        ),
+    )
+    _RULE_SPREAD_COMPONENT = _RegexRule(
+        name="spread_component",
+        match_re=re.compile(r"\bOmega[\s_]+(?:I|D|OD|Total)\s*="),
+        parse_re=re.compile(
+            rf"(?:(?:Spreads|Final\s+Spread|Total\s+Spread)\s*\((?P<unit>Ang|Bohr)\^2\)\s+)?"
+            rf"\bOmega[\s_]+(?P<kind>I|D|OD|Total)\s*=\s*(?P<value>{_FLOAT_RE})",
+            re.IGNORECASE,
+        ),
+    )
+
+    _RE_TABLE_BORDER = re.compile(r"^\s*[*+][-=+]+[*+]\s*$")
+    _RE_INITIAL_STATE = re.compile(r"^\s*Initial State\s*$")
+    _RE_FINAL_STATE = re.compile(r"^\s*Final State\s*$")
+    _RE_SUM_CENTRES = re.compile(r"Sum of centres and spreads")
+    _RE_DIS_CONV = re.compile(r"Disentanglement converged", re.IGNORECASE)
+    _RE_DIS_MAXITER = re.compile(
+        r"Maximum number of disentanglement iterations reached", re.IGNORECASE
+    )
+    _RE_WAN_CONV = re.compile(
+        r"(?:Wannierisation convergence criteria satisfied|Wannierisation converged|<<<\s+Delta\s*<)",
+        re.IGNORECASE,
+    )
+    _RE_WAN_MAXITER = re.compile(
+        r"Maximum number of wannierisation iterations reached", re.IGNORECASE
+    )
+
+    def __init__(
+        self,
+        *,
+        verbosity: int = 0,
+        strict: bool = False,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self.verbosity = verbosity
+        self.strict = strict
+        self.logger = configure_logging(verbosity, logger=logger)
+
+    def _match_and_parse(
+        self,
+        rule: _RegexRule,
+        line: str,
+        lineno: int,
+        warnings_list: list[str],
+    ) -> re.Match[str] | None:
+        """Apply Stage-1 trigger and Stage-2 strict parse to ``line``."""
+        if not rule.match_re.search(line):
+            return None
+
+        self.logger.debug(
+            "Line %d triggered Stage-1 rule '%s': %s",
+            lineno,
+            rule.name,
+            line.rstrip(),
+        )
+        match = rule.parse_re.search(line)
+        if match is None:
+            msg = (
+                f"Line {lineno}: matched Stage-1 trigger '{rule.name}' "
+                f"but failed Stage-2 parse: {line.strip()!r}"
+            )
+            warnings_list.append(msg)
+            self.logger.warning("%s", msg)
+            if self.strict:
+                raise WoutParseError(msg)
+            return None
+
+        self.logger.debug(
+            "Line %d parsed Stage-2 rule '%s' -> %s",
+            lineno,
+            rule.name,
+            match.groupdict(),
+        )
+        return match
+
+    def _warn(self, message: str, warnings_list: list[str]) -> None:
+        """Emit a diagnostic warning (and raise in strict mode)."""
+        warnings_list.append(message)
+        self.logger.warning("%s", message)
+        if self.strict:
+            raise WoutParseError(message)
+
+    def _parse_single_file(self, file_path: Path) -> WoutData:
+        """Parse a single Wannier90 ``seedname.wout`` file from disk."""
+        self.logger.info("Parsing Wannier90 .wout file: %s", file_path)
+        with file_path.open("r", encoding="utf-8", errors="replace") as fh:
+            return self.parse_lines(fh, source=file_path)
+
+    def parse_file(self, path: str | Path | None = None) -> WoutData:
+        """Parse a Wannier90 ``seedname.wout`` file, or smart-search a directory.
+
+        If ``path`` is ``None``, defaults to smart-searching ``"./"`` via
+        :meth:`parse_directory`. If ``path`` points to a directory, smart-searches
+        that directory. Otherwise parses the specified ``.wout`` file directly.
+        """
+        if path is None:
+            return self.parse_directory(Path("."))
+        target = Path(path)
+        if target.is_dir():
+            return self.parse_directory(target)
+        return self._parse_single_file(target)
+
+    def parse_directory(
+        self,
+        directory: str | Path = ".",
+        *,
+        coord_tol: float = 1e-4,
+        vol_tol: float = 1e-3,
+        centre_tol: float = 1e-4,
+        spread_tol: float = 1e-5,
+    ) -> WoutData:
+        """Smart-search ``directory`` (default ``"./"``) for ``*.wout`` files.
+
+        Behavior:
+            - **0 files:** raises :class:`FileNotFoundError`.
+            - **1 file:** parses and returns it directly.
+            - **>1 files:** logs a ``WARNING``, parses **all** candidates, and
+              compares physical parameters against the newest file (by
+              modification time ``st_mtime_ns``):
+
+              1. If any critical physical parameter differs (``num_wann``,
+                 ``lattice_vectors``, ``reciprocal_vectors``, ``cell_volume``,
+                 atomic species/positions, ``mp_grid``, ``num_kpts``), raises
+                 :class:`WoutConflictError` because the files represent
+                 different physical systems.
+              2. If only non-critical parameters differ (e.g., spreads,
+                 Wannier centres, convergence status, ``num_bands``,
+                 ``source_length_unit``), logs a ``WARNING`` detailing the
+                 differences and returns the **newer** file.
+        """
+        dir_path = Path(directory)
+        candidates = find_wout_files(dir_path)
+
+        if not candidates:
+            raise FileNotFoundError(
+                f"No .wout files found in directory: {dir_path}"
+            )
+
+        if len(candidates) == 1:
+            self.logger.info(
+                "Smart search found single .wout file in %s: %s",
+                dir_path,
+                candidates[0].name,
+            )
+            return self._parse_single_file(candidates[0])
+
+        names = ", ".join(p.name for p in candidates)
+        multi_msg = (
+            f"Found {len(candidates)} .wout files in {dir_path} "
+            f"(newest first: {names}); parsing all to check physical consistency."
+        )
+        self.logger.warning("%s", multi_msg)
+
+        parsed = [self._parse_single_file(p) for p in candidates]
+        selected = parsed[0]
+        selected_name = selected.source.name if selected.source else "<unknown>"
+
+        # 1. Check critical physical parameters (must match across all .wout files).
+        critical_conflicts: list[str] = []
+        for other in parsed[1:]:
+            diffs = _compare_wout_critical(
+                selected,
+                other,
+                coord_tol=coord_tol,
+                vol_tol=vol_tol,
+            )
+            if diffs:
+                other_name = other.source.name if other.source else "<unknown>"
+                critical_conflicts.append(
+                    f"{selected_name} vs {other_name}: " + "; ".join(diffs)
+                )
+
+        if critical_conflicts:
+            raise WoutConflictError(
+                f"Conflicting physical systems among .wout files in {dir_path}: "
+                + " | ".join(critical_conflicts)
+            )
+
+        # 2. Check non-critical parameters (warn and keep the newer file).
+        selected.warnings.append(multi_msg)
+        noncritical_diffs: list[str] = []
+        for other in parsed[1:]:
+            diffs = _compare_wout_noncritical(
+                selected,
+                other,
+                centre_tol=centre_tol,
+                spread_tol=spread_tol,
+            )
+            if diffs:
+                other_name = other.source.name if other.source else "<unknown>"
+                noncritical_diffs.append(
+                    f"{selected_name} vs {other_name}: " + "; ".join(diffs)
+                )
+
+        if noncritical_diffs:
+            diff_msg = (
+                f"Non-critical parameters differ across .wout files in {dir_path} "
+                f"({' | '.join(noncritical_diffs)}); selecting newer file '{selected_name}'."
+            )
+            self.logger.warning("%s", diff_msg)
+            selected.warnings.append(diff_msg)
+        else:
+            self.logger.info(
+                "All %d .wout files in %s agree; selecting newer file '%s'.",
+                len(parsed),
+                dir_path,
+                selected_name,
+            )
+
+        return selected
+
+    def parse_lines(
+        self,
+        lines: Iterable[str],
+        *,
+        source: Path | None = None,
+    ) -> WoutData:
+        """Parse Wannier90 ``.wout`` content from any line iterable."""
+        data = WoutData(source=source, length_unit="Ang", source_length_unit="Ang")
+        warnings_list = data.warnings
+
+        # Track section-local units (defaulting to main declared unit, which defaults to Ang).
+        main_unit = "Ang"
+        lattice_unit: str | None = None
+        recip_unit: str | None = None
+        atom_unit: str | None = None
+        spread_unit: str | None = None
+
+        lattice_rows: dict[int, np.ndarray] = {}
+        recip_rows: dict[int, np.ndarray] = {}
+        raw_volume: tuple[float, str | None] | None = None
+        raw_atoms: list[tuple[str, int, np.ndarray, np.ndarray]] = []
+        initial_wfs: dict[int, tuple[np.ndarray, float]] = {}
+        final_wfs: dict[int, tuple[np.ndarray, float]] = {}
+        raw_omegas: dict[str, tuple[float, str | None]] = {}
+
+        in_atoms_table = False
+        wf_section: str | None = None  # "initial" | "final" | None
+
+        for lineno, line in enumerate(lines, start=1):
+            # --- Atomic positions table state machine ---
+            if in_atoms_table:
+                if self._RE_TABLE_BORDER.match(line):
+                    if line.lstrip().startswith("*"):
+                        in_atoms_table = False
+                        self.logger.debug("Line %d closed atomic sites table.", lineno)
+                    continue
+                if not line.strip():
+                    in_atoms_table = False
+                    continue
+                m_atom = self._match_and_parse(
+                    self._RULE_ATOM_ROW, line, lineno, warnings_list
+                )
+                if m_atom is not None:
+                    frac = np.array(
+                        [
+                            _parse_float(m_atom.group("fx")),
+                            _parse_float(m_atom.group("fy")),
+                            _parse_float(m_atom.group("fz")),
+                        ],
+                        dtype=np.float64,
+                    )
+                    cart = np.array(
+                        [
+                            _parse_float(m_atom.group("cx")),
+                            _parse_float(m_atom.group("cy")),
+                            _parse_float(m_atom.group("cz")),
+                        ],
+                        dtype=np.float64,
+                    )
+                    raw_atoms.append(
+                        (m_atom.group("symbol"), int(m_atom.group("index")), frac, cart)
+                    )
+                continue
+
+            # --- Section transitions for WF states ---
+            if self._RE_INITIAL_STATE.match(line):
+                wf_section = "initial"
+                initial_wfs.clear()
+                self.logger.debug("Line %d entered Initial State block.", lineno)
+                continue
+            if self._RE_FINAL_STATE.match(line):
+                wf_section = "final"
+                final_wfs.clear()
+                self.logger.debug("Line %d entered Final State block.", lineno)
+                continue
+            if self._RE_SUM_CENTRES.search(line):
+                if wf_section is not None:
+                    self.logger.debug(
+                        "Line %d closed %s State block.", lineno, wf_section
+                    )
+                wf_section = None
+                continue
+
+            # --- Table header for atomic sites ---
+            m_atom_hdr = self._match_and_parse(
+                self._RULE_ATOM_HEADER, line, lineno, warnings_list
+            )
+            if m_atom_hdr is not None:
+                in_atoms_table = True
+                atom_unit = m_atom_hdr.group("unit")
+                raw_atoms.clear()
+                self.logger.debug(
+                    "Line %d entered atomic sites table (unit=%s).", lineno, atom_unit
+                )
+                continue
+
+            # --- Main parameters & k-grid (note: mp_grid and num_kpts may share a line) ---
+            m_unit = self._match_and_parse(
+                self._RULE_LENGTH_UNIT, line, lineno, warnings_list
+            )
+            if m_unit is not None:
+                main_unit = m_unit.group("unit")
+                data.source_length_unit = main_unit
+                continue
+
+            m_nw = self._match_and_parse(
+                self._RULE_NUM_WANN, line, lineno, warnings_list
+            )
+            if m_nw is not None:
+                data.num_wann = int(m_nw.group("value"))
+                continue
+
+            m_nb = self._match_and_parse(
+                self._RULE_NUM_BANDS, line, lineno, warnings_list
+            )
+            if m_nb is not None:
+                data.num_bands = int(m_nb.group("value"))
+                continue
+
+            matched_kgrid = False
+            m_mp = self._match_and_parse(
+                self._RULE_MP_GRID, line, lineno, warnings_list
+            )
+            if m_mp is not None:
+                data.mp_grid = (
+                    int(m_mp.group("nk1")),
+                    int(m_mp.group("nk2")),
+                    int(m_mp.group("nk3")),
+                )
+                matched_kgrid = True
+
+            m_nk = self._match_and_parse(
+                self._RULE_NUM_KPTS, line, lineno, warnings_list
+            )
+            if m_nk is not None:
+                data.num_kpts = int(m_nk.group("value"))
+                matched_kgrid = True
+
+            if matched_kgrid:
+                continue
+
+            # --- Lattice & reciprocal vectors ---
+            m_lat_hdr = self._match_and_parse(
+                self._RULE_LATTICE_HEADER, line, lineno, warnings_list
+            )
+            if m_lat_hdr is not None:
+                lattice_unit = m_lat_hdr.group("unit")
+                continue
+
+            m_lat = self._match_and_parse(
+                self._RULE_LATTICE_VEC, line, lineno, warnings_list
+            )
+            if m_lat is not None:
+                idx = int(m_lat.group("idx"))
+                lattice_rows[idx] = np.array(
+                    [
+                        _parse_float(m_lat.group("x")),
+                        _parse_float(m_lat.group("y")),
+                        _parse_float(m_lat.group("z")),
+                    ],
+                    dtype=np.float64,
+                )
+                continue
+
+            m_vol = self._match_and_parse(
+                self._RULE_CELL_VOLUME, line, lineno, warnings_list
+            )
+            if m_vol is not None:
+                raw_volume = (_parse_float(m_vol.group("vol")), m_vol.group("unit"))
+                continue
+
+            m_rec_hdr = self._match_and_parse(
+                self._RULE_RECIP_HEADER, line, lineno, warnings_list
+            )
+            if m_rec_hdr is not None:
+                recip_unit = m_rec_hdr.group("unit")
+                continue
+
+            m_rec = self._match_and_parse(
+                self._RULE_RECIP_VEC, line, lineno, warnings_list
+            )
+            if m_rec is not None:
+                idx = int(m_rec.group("idx"))
+                recip_rows[idx] = np.array(
+                    [
+                        _parse_float(m_rec.group("x")),
+                        _parse_float(m_rec.group("y")),
+                        _parse_float(m_rec.group("z")),
+                    ],
+                    dtype=np.float64,
+                )
+                continue
+
+            # --- Wannier centres and spreads ---
+            m_wf = self._match_and_parse(
+                self._RULE_WF_CENTRE, line, lineno, warnings_list
+            )
+            if m_wf is not None:
+                idx = int(m_wf.group("idx"))
+                centre = np.array(
+                    [
+                        _parse_float(m_wf.group("x")),
+                        _parse_float(m_wf.group("y")),
+                        _parse_float(m_wf.group("z")),
+                    ],
+                    dtype=np.float64,
+                )
+                spread = _parse_float(m_wf.group("spread"))
+                if wf_section == "initial":
+                    initial_wfs[idx] = (centre, spread)
+                elif wf_section == "final":
+                    final_wfs[idx] = (centre, spread)
+                else:
+                    self.logger.debug(
+                        "Line %d ignored intermediate WF centre/spread outside Initial/Final State.",
+                        lineno,
+                    )
+                continue
+
+            m_omega = self._match_and_parse(
+                self._RULE_SPREAD_COMPONENT, line, lineno, warnings_list
+            )
+            if m_omega is not None:
+                kind = m_omega.group("kind").lower()
+                unit_token = m_omega.group("unit")
+                if unit_token is not None:
+                    spread_unit = unit_token
+                raw_omegas[kind] = (_parse_float(m_omega.group("value")), unit_token)
+                continue
+
+            # --- Convergence markers ---
+            if self._RE_DIS_CONV.search(line):
+                data.converged_disentanglement = True
+                self.logger.debug("Line %d detected disentanglement convergence.", lineno)
+            elif self._RE_DIS_MAXITER.search(line):
+                data.converged_disentanglement = False
+                self.logger.debug(
+                    "Line %d detected disentanglement max-iteration warning.", lineno
+                )
+            elif self._RE_WAN_CONV.search(line):
+                data.converged_wannierise = True
+                self.logger.debug("Line %d detected wannierisation convergence.", lineno)
+            elif self._RE_WAN_MAXITER.search(line):
+                data.converged_wannierise = False
+                self.logger.debug(
+                    "Line %d detected wannierisation max-iteration warning.", lineno
+                )
+
+        # -------------------------------------------------------------------
+        # Post-processing & canonical unit normalization (-> Å, Å^-1, Å^2, Å^3)
+        # -------------------------------------------------------------------
+        if data.source_length_unit == "Ang":
+            for candidate_unit in (lattice_unit, recip_unit, atom_unit, spread_unit):
+                if candidate_unit is not None and candidate_unit.lower() != "ang":
+                    data.source_length_unit = candidate_unit
+                    main_unit = candidate_unit
+                    break
+
+        main_scale = _length_scale(main_unit)
+        if main_scale != 1.0:
+            self.logger.info(
+                "Converting .wout length quantities from %s to Ang (scale=%.12f).",
+                main_unit,
+                main_scale,
+            )
+
+        if lattice_rows:
+            if set(lattice_rows.keys()) == {1, 2, 3}:
+                lat_scale = _length_scale(lattice_unit or main_unit)
+                data.lattice_vectors = (
+                    np.vstack([lattice_rows[1], lattice_rows[2], lattice_rows[3]])
+                    * lat_scale
+                )
+            else:
+                self._warn(
+                    f"Incomplete lattice vectors parsed: found indices {sorted(lattice_rows)}",
+                    warnings_list,
+                )
+
+        if recip_rows:
+            if set(recip_rows.keys()) == {1, 2, 3}:
+                rec_scale = _length_scale(recip_unit or main_unit)
+                data.reciprocal_vectors = (
+                    np.vstack([recip_rows[1], recip_rows[2], recip_rows[3]]) / rec_scale
+                )
+            else:
+                self._warn(
+                    f"Incomplete reciprocal-space vectors parsed: found indices {sorted(recip_rows)}",
+                    warnings_list,
+                )
+
+        if raw_volume is not None:
+            vol_val, vol_unit = raw_volume
+            vol_scale = _length_scale(vol_unit or main_unit)
+            data.cell_volume = vol_val * (vol_scale**3)
+
+        if raw_atoms:
+            at_scale = _length_scale(atom_unit or main_unit)
+            data.atoms = [
+                AtomSite(
+                    symbol=sym,
+                    index=idx,
+                    frac_coords=frac,
+                    cart_coords=cart * at_scale,
+                )
+                for sym, idx, frac, cart in raw_atoms
+            ]
+
+        wf_scale = _length_scale(spread_unit or main_unit)
+
+        if initial_wfs:
+            ordered = [initial_wfs[k] for k in sorted(initial_wfs)]
+            data.initial_wannier_centres = (
+                np.vstack([c for c, _ in ordered]) * wf_scale
+            )
+            data.initial_wannier_spreads = (
+                np.array([s for _, s in ordered], dtype=np.float64) * (wf_scale**2)
+            )
+
+        if final_wfs:
+            ordered = [final_wfs[k] for k in sorted(final_wfs)]
+            data.wannier_centres = np.vstack([c for c, _ in ordered]) * wf_scale
+            data.wannier_spreads = (
+                np.array([s for _, s in ordered], dtype=np.float64) * (wf_scale**2)
+            )
+        elif initial_wfs:
+            self._warn(
+                "Final State block not found; falling back to Initial State Wannier centres/spreads.",
+                warnings_list,
+            )
+            data.wannier_centres = data.initial_wannier_centres.copy()  # type: ignore[union-attr]
+            data.wannier_spreads = data.initial_wannier_spreads.copy()  # type: ignore[union-attr]
+
+        if data.num_wann is not None and data.wannier_centres is not None:
+            if data.wannier_centres.shape[0] != data.num_wann:
+                self._warn(
+                    f"num_wann ({data.num_wann}) does not match parsed Wannier centre count "
+                    f"({data.wannier_centres.shape[0]}).",
+                    warnings_list,
+                )
+
+        for kind, (val, unit_token) in raw_omegas.items():
+            s_scale = _length_scale(unit_token or spread_unit or main_unit)
+            converted = val * (s_scale**2)
+            if kind == "i":
+                data.omega_i = converted
+            elif kind == "d":
+                data.omega_d = converted
+            elif kind == "od":
+                data.omega_od = converted
+            elif kind == "total":
+                data.omega_total = converted
+
+        self.logger.info(
+            "Parsed .wout summary: num_wann=%s, num_bands=%s, atoms=%d, "
+            "source_unit=%s -> %s, omega_total=%s Ang^2, warnings=%d",
+            data.num_wann,
+            data.num_bands,
+            len(data.atoms),
+            data.source_length_unit,
+            data.length_unit,
+            f"{data.omega_total:.6f}" if data.omega_total is not None else "None",
+            len(data.warnings),
+        )
+        return data
+
+
+# ---------------------------------------------------------------------------
+# Smart .wout discovery and physical-consistency comparison helpers
+# ---------------------------------------------------------------------------
+
+
+def find_wout_files(directory: str | Path = ".") -> list[Path]:
+    """Return all ``*.wout`` files in ``directory``, ordered newest-first.
+
+    Files are sorted descending by modification time ``(st_mtime_ns, name)``
+    so index ``0`` is always the newest file.
+    """
+    dir_path = Path(directory)
+    if not dir_path.is_dir():
+        raise NotADirectoryError(f"Not a directory: {dir_path}")
+    files = [p for p in dir_path.glob("*.wout") if p.is_file()]
+    files.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+    return files
+
+
+def read_wout(
+    path: str | Path | None = None,
+    *,
+    verbosity: int = 0,
+    strict: bool = False,
+    logger: logging.Logger | None = None,
+) -> WoutData:
+    """Parse a Wannier90 ``.wout`` file, or smart-search ``"./"`` if ``path`` is ``None``."""
+    return WoutParser(
+        verbosity=verbosity,
+        strict=strict,
+        logger=logger,
+    ).parse_file(path)
+
+
+def _compare_optional_array(
+    label: str,
+    a: np.ndarray | None,
+    b: np.ndarray | None,
+    *,
+    atol: float,
+    unit: str = "",
+) -> str | None:
+    """Compare two optional NumPy arrays and return a diff description or ``None``."""
+    if a is None and b is None:
+        return None
+    if a is None or b is None:
+        return f"{label} ({'missing' if a is None else 'present'} vs {'missing' if b is None else 'present'})"
+    if a.shape != b.shape:
+        return f"{label} shape ({a.shape} vs {b.shape})"
+    if not np.allclose(a, b, atol=atol, rtol=0.0):
+        max_diff = float(np.max(np.abs(a - b)))
+        suffix = f" {unit}" if unit else ""
+        return f"{label} (max_diff={max_diff:.6g}{suffix})"
+    return None
+
+
+def _compare_optional_scalar(
+    label: str,
+    a: float | None,
+    b: float | None,
+    *,
+    atol: float,
+    rtol: float = 0.0,
+    unit: str = "",
+) -> str | None:
+    """Compare two optional floats and return a diff description or ``None``."""
+    if a is None and b is None:
+        return None
+    if a is None or b is None:
+        return f"{label} ({a} vs {b})"
+    if not np.isclose(a, b, atol=atol, rtol=rtol):
+        suffix = f" {unit}" if unit else ""
+        return f"{label} ({a:.6g} vs {b:.6g}{suffix})"
+    return None
+
+
+def _compare_wout_critical(
+    ref: WoutData,
+    other: WoutData,
+    *,
+    coord_tol: float = 1e-4,
+    vol_tol: float = 1e-3,
+) -> list[str]:
+    """Compare critical physical parameters that define the crystal & HR manifold."""
+    diffs: list[str] = []
+
+    if ref.num_wann != other.num_wann:
+        diffs.append(f"num_wann ({ref.num_wann} vs {other.num_wann})")
+
+    if ref.mp_grid != other.mp_grid:
+        diffs.append(f"mp_grid ({ref.mp_grid} vs {other.mp_grid})")
+
+    if ref.num_kpts != other.num_kpts:
+        diffs.append(f"num_kpts ({ref.num_kpts} vs {other.num_kpts})")
+
+    lat_diff = _compare_optional_array(
+        "lattice_vectors",
+        ref.lattice_vectors,
+        other.lattice_vectors,
+        atol=coord_tol,
+        unit="Ang",
+    )
+    if lat_diff:
+        diffs.append(lat_diff)
+
+    rec_diff = _compare_optional_array(
+        "reciprocal_vectors",
+        ref.reciprocal_vectors,
+        other.reciprocal_vectors,
+        atol=coord_tol,
+        unit="Ang^-1",
+    )
+    if rec_diff:
+        diffs.append(rec_diff)
+
+    vol_diff = _compare_optional_scalar(
+        "cell_volume",
+        ref.cell_volume,
+        other.cell_volume,
+        atol=vol_tol,
+        rtol=1e-4,
+        unit="Ang^3",
+    )
+    if vol_diff:
+        diffs.append(vol_diff)
+
+    if len(ref.atoms) != len(other.atoms):
+        diffs.append(f"atom_count ({len(ref.atoms)} vs {len(other.atoms)})")
+    else:
+        for idx, (a, b) in enumerate(zip(ref.atoms, other.atoms), start=1):
+            if a.symbol != b.symbol or a.index != b.index:
+                diffs.append(
+                    f"atom[{idx}] species ({a.symbol}{a.index} vs {b.symbol}{b.index})"
+                )
+                break
+            if not np.allclose(a.frac_coords, b.frac_coords, atol=coord_tol, rtol=0.0):
+                max_diff = float(np.max(np.abs(a.frac_coords - b.frac_coords)))
+                diffs.append(
+                    f"atom[{idx}] ({a.symbol}{a.index}) frac_coords (max_diff={max_diff:.6g})"
+                )
+                break
+            if not np.allclose(a.cart_coords, b.cart_coords, atol=coord_tol, rtol=0.0):
+                max_diff = float(np.max(np.abs(a.cart_coords - b.cart_coords)))
+                diffs.append(
+                    f"atom[{idx}] ({a.symbol}{a.index}) cart_coords (max_diff={max_diff:.6g} Ang)"
+                )
+                break
+
+    return diffs
+
+
+def _compare_wout_noncritical(
+    ref: WoutData,
+    other: WoutData,
+    *,
+    centre_tol: float = 1e-4,
+    spread_tol: float = 1e-5,
+) -> list[str]:
+    """Compare non-critical Wannierisation/run parameters across ``.wout`` files."""
+    diffs: list[str] = []
+
+    if ref.num_bands != other.num_bands:
+        diffs.append(f"num_bands ({ref.num_bands} vs {other.num_bands})")
+
+    if ref.source_length_unit.lower() != other.source_length_unit.lower():
+        diffs.append(
+            f"source_length_unit ({ref.source_length_unit} vs {other.source_length_unit})"
+        )
+
+    for label, a, b, tol, unit in (
+        ("wannier_centres", ref.wannier_centres, other.wannier_centres, centre_tol, "Ang"),
+        ("wannier_spreads", ref.wannier_spreads, other.wannier_spreads, spread_tol, "Ang^2"),
+        (
+            "initial_wannier_centres",
+            ref.initial_wannier_centres,
+            other.initial_wannier_centres,
+            centre_tol,
+            "Ang",
+        ),
+        (
+            "initial_wannier_spreads",
+            ref.initial_wannier_spreads,
+            other.initial_wannier_spreads,
+            spread_tol,
+            "Ang^2",
+        ),
+    ):
+        arr_diff = _compare_optional_array(label, a, b, atol=tol, unit=unit)
+        if arr_diff:
+            diffs.append(arr_diff)
+
+    for label, a, b in (
+        ("omega_i", ref.omega_i, other.omega_i),
+        ("omega_d", ref.omega_d, other.omega_d),
+        ("omega_od", ref.omega_od, other.omega_od),
+        ("omega_total", ref.omega_total, other.omega_total),
+    ):
+        sc_diff = _compare_optional_scalar(label, a, b, atol=spread_tol, unit="Ang^2")
+        if sc_diff:
+            diffs.append(sc_diff)
+
+    if ref.converged_disentanglement != other.converged_disentanglement:
+        diffs.append(
+            f"converged_disentanglement ({ref.converged_disentanglement} vs {other.converged_disentanglement})"
+        )
+    if ref.converged_wannierise != other.converged_wannierise:
+        diffs.append(
+            f"converged_wannierise ({ref.converged_wannierise} vs {other.converged_wannierise})"
+        )
+
+    return diffs
+
+
+# ---------------------------------------------------------------------------
+# seedname_hr.dat loader
+# ---------------------------------------------------------------------------
+
+
+def read_hr_dat(
+    path: str | Path,
+    *,
+    divide_by_degeneracy: bool = True,
+    verbosity: int = 0,
+    check_hermiticity: bool = True,
+    hermiticity_tol: float = 1e-6,
+    logger: logging.Logger | None = None,
+) -> HRData:
+    """Load a Wannier90 ``seedname_hr.dat`` real-space tight-binding Hamiltonian.
+
+    Units:
+        - ``r_vectors``: dimensionless integers in direct lattice basis
+          (:math:`\\mathbf{R} = R_1 \\mathbf{a}_1 + R_2 \\mathbf{a}_2 + R_3 \\mathbf{a}_3`).
+        - ``hoppings``: complex energies in **eV**.
+
+    Degeneracy Convention:
+        Wannier90 defines the Fourier-interpolated Bloch Hamiltonian as:
+
+        .. math::
+
+            H_{mn}(\\mathbf{k}) = \\sum_{\\mathbf{R}} \\frac{H_{mn}(\\mathbf{R})}{g(\\mathbf{R})} e^{i \\mathbf{k} \\cdot \\mathbf{R}}
+
+        where :math:`g(\\mathbf{R})` is the Wigner-Seitz cell degeneracy stored
+        in ``degeneracies``. **By default (``divide_by_degeneracy=True``), this
+        loader divides ``hoppings`` by ``degeneracies`` immediately upon
+        loading** so downstream Fourier transforms can use ``hr.hoppings``
+        directly. The original integer ``degeneracies`` are preserved on
+        :class:`HRData`, and un-divided values remain accessible via
+        ``hr.raw_hoppings`` (or by passing ``divide_by_degeneracy=False``).
+
+    Args:
+        path: Path to ``seedname_hr.dat``.
+        divide_by_degeneracy: If ``True`` (default), divide ``hoppings`` by
+            ``degeneracies[:, None, None]``. Set ``False`` to keep raw values.
+        verbosity: Logging verbosity (``-1`` quiet, ``0`` warning, ``1`` info, ``2`` debug).
+        check_hermiticity: If ``True``, compute Hermiticity error and log a
+            ``WARNING`` if it exceeds ``hermiticity_tol`` (in eV).
+        hermiticity_tol: Tolerance in **eV** for the Hermiticity diagnostic.
+        logger: Optional custom logger.
+
+    Returns:
+        :class:`HRData` instance containing ``r_vectors``, ``degeneracies``,
+        and ``hoppings``.
+
+    Raises:
+        HRDatParseError: If the file header, degeneracy block, row count,
+            Wannier indices, or ``R``-vector grouping is malformed.
+    """
+    log = configure_logging(verbosity, logger=logger)
+    file_path = Path(path)
+    log.info("Reading Wannier90 _hr.dat file: %s", file_path)
+
+    with file_path.open("r", encoding="utf-8", errors="replace") as fh:
+        header_line = fh.readline()
+        if not header_line:
+            raise HRDatParseError(f"{file_path}: file is empty.")
+        header = header_line.strip()
+
+        num_wann_line = fh.readline()
+        nrpts_line = fh.readline()
+        if not num_wann_line or not nrpts_line:
+            raise HRDatParseError(
+                f"{file_path}: truncated header (expected num_wann and nrpts)."
+            )
+        try:
+            num_wann = int(num_wann_line.strip())
+            nrpts = int(nrpts_line.strip())
+        except ValueError as exc:
+            raise HRDatParseError(
+                f"{file_path}: invalid num_wann/nrpts header values: "
+                f"{num_wann_line.strip()!r}, {nrpts_line.strip()!r}"
+            ) from exc
+
+        if num_wann <= 0 or nrpts <= 0:
+            raise HRDatParseError(
+                f"{file_path}: num_wann ({num_wann}) and nrpts ({nrpts}) must be positive."
+            )
+
+        log.debug("Header=%r, num_wann=%d, nrpts=%d", header, num_wann, nrpts)
+
+        # Read exactly nrpts integer degeneracies regardless of line wrapping (15/line standard).
+        degen_values: list[int] = []
+        while len(degen_values) < nrpts:
+            line = fh.readline()
+            if not line:
+                raise HRDatParseError(
+                    f"{file_path}: unexpected EOF while reading degeneracies "
+                    f"(got {len(degen_values)} of {nrpts})."
+                )
+            stripped = line.strip()
+            if not stripped:
+                continue
+            tokens = stripped.split()
+            try:
+                degen_values.extend(int(tok) for tok in tokens)
+            except ValueError as exc:
+                raise HRDatParseError(
+                    f"{file_path}: non-integer degeneracy token in line: {stripped!r}"
+                ) from exc
+
+        if len(degen_values) != nrpts:
+            raise HRDatParseError(
+                f"{file_path}: expected {nrpts} degeneracy values, "
+                f"but read {len(degen_values)} before matrix body."
+            )
+
+        degeneracies = np.asarray(degen_values, dtype=np.int64)
+        if np.any(degeneracies <= 0):
+            raise HRDatParseError(
+                f"{file_path}: all Wigner-Seitz degeneracies must be >= 1."
+            )
+
+        # Read remaining numeric body in one vectorized pass.
+        body_text = fh.read()
+
+    if "D" in body_text or "d" in body_text:
+        body_text = body_text.replace("D", "E").replace("d", "e")
+
+    flat = np.fromstring(body_text, dtype=np.float64, sep=" ")
+    expected_rows = nrpts * num_wann * num_wann
+    expected_values = expected_rows * 7
+
+    if flat.size != expected_values:
+        raise HRDatParseError(
+            f"{file_path}: expected {expected_rows} rows ({expected_values} numbers) "
+            f"for nrpts={nrpts}, num_wann={num_wann}, but parsed {flat.size} numbers."
+        )
+
+    table = flat.reshape(expected_rows, 7)
+
+    # Validate integer columns (R1, R2, R3, m, n).
+    int_cols_float = table[:, :5]
+    int_cols = np.rint(int_cols_float).astype(np.int64)
+    if not np.all(int_cols_float == int_cols):
+        raise HRDatParseError(
+            f"{file_path}: non-integer values detected in (R1, R2, R3, m, n) columns."
+        )
+
+    block_size = num_wann * num_wann
+    r_blocks = int_cols[:, :3].reshape(nrpts, block_size, 3)
+
+    # Verify each R-block has a constant (R1, R2, R3) so degeneracies[ir] maps unambiguously.
+    r_vectors = r_blocks[:, 0, :].copy()
+    if not np.all(r_blocks == r_vectors[:, np.newaxis, :]):
+        raise HRDatParseError(
+            f"{file_path}: matrix rows are not grouped into contiguous blocks of "
+            f"{block_size} entries per R-vector."
+        )
+
+    # Verify R-vectors are unique across blocks.
+    if np.unique(r_vectors, axis=0).shape[0] != nrpts:
+        raise HRDatParseError(
+            f"{file_path}: duplicate R-vector blocks detected in matrix body."
+        )
+
+    m_idx = int_cols[:, 3].reshape(nrpts, block_size) - 1
+    n_idx = int_cols[:, 4].reshape(nrpts, block_size) - 1
+    if (
+        np.any(m_idx < 0)
+        or np.any(m_idx >= num_wann)
+        or np.any(n_idx < 0)
+        or np.any(n_idx >= num_wann)
+    ):
+        raise HRDatParseError(
+            f"{file_path}: Wannier indices (m, n) out of range 1..{num_wann}."
+        )
+
+    # Verify each R-block contains every (m, n) pair exactly once (order-independent).
+    pair_ids = m_idx * num_wann + n_idx
+    expected_pairs = np.arange(block_size, dtype=np.int64)
+    if not np.all(np.sort(pair_ids, axis=1) == expected_pairs[np.newaxis, :]):
+        raise HRDatParseError(
+            f"{file_path}: missing or duplicate (m, n) matrix elements inside an R-block."
+        )
+
+    re_vals = table[:, 5].reshape(nrpts, block_size)
+    im_vals = table[:, 6].reshape(nrpts, block_size)
+
+    hoppings = np.empty((nrpts, num_wann, num_wann), dtype=np.complex128)
+    r_indices = np.arange(nrpts, dtype=np.int64)[:, np.newaxis]
+    hoppings[r_indices, m_idx, n_idx] = re_vals + 1j * im_vals
+
+    # -----------------------------------------------------------------------
+    # Degeneracy scaling (see docstring "Degeneracy Convention").
+    # Divided here by default so downstream Fourier sums use `hr.hoppings`
+    # directly. Change `divide_by_degeneracy` default or pass False to retain
+    # raw H_mn(R) values.
+    # -----------------------------------------------------------------------
+    if divide_by_degeneracy:
+        hoppings = hoppings / degeneracies[:, np.newaxis, np.newaxis]
+        log.debug("Divided hoppings by Wigner-Seitz degeneracies g(R).")
+    else:
+        log.debug("Retained raw hoppings without dividing by degeneracies g(R).")
+
+    hr = HRData(
+        header=header,
+        num_wann=num_wann,
+        nrpts=nrpts,
+        r_vectors=r_vectors,
+        degeneracies=degeneracies,
+        hoppings=hoppings,
+        degeneracy_applied=divide_by_degeneracy,
+        source=file_path,
+        unit="eV",
+    )
+
+    if check_hermiticity:
+        herm_err = hr.max_hermiticity_error()
+        log.debug("Max Hermiticity error: %.3e eV", herm_err)
+        if herm_err > hermiticity_tol:
+            log.warning(
+                "%s: Hermiticity error %.3e eV exceeds tolerance %.3e eV.",
+                file_path,
+                herm_err,
+                hermiticity_tol,
+            )
+
+    log.info(
+        "Loaded _hr.dat summary: num_wann=%d, nrpts=%d, degeneracy_applied=%s, r_zero_index=%s",
+        hr.num_wann,
+        hr.nrpts,
+        hr.degeneracy_applied,
+        hr.r_zero_index,
+    )
+    return hr
+
+
+# ---------------------------------------------------------------------------
+# CLI entry point (python -m qm_wannier.io)
+# ---------------------------------------------------------------------------
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build the ``argparse`` CLI parser for quick I/O inspection."""
+    parser = argparse.ArgumentParser(
+        prog="python -m qm_wannier.io",
+        description="Inspect Wannier90 seedname.wout and seedname_hr.dat files.",
+    )
+    parser.add_argument(
+        "--wout",
+        nargs="?",
+        const=Path("."),
+        type=Path,
+        default=None,
+        help=(
+            "Path to a Wannier90 .wout file or directory to smart-search. "
+            "If omitted alongside --hr, defaults to smart-searching './'."
+        ),
+    )
+    parser.add_argument(
+        "--hr",
+        type=Path,
+        default=None,
+        help="Path to Wannier90 seedname_hr.dat file to load and summarize.",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail immediately on Stage-1/Stage-2 .wout parse mismatches.",
+    )
+    parser.add_argument(
+        "--no-degeneracy-division",
+        action="store_true",
+        help="Keep raw H(R) values in read_hr_dat instead of dividing by g(R).",
+    )
+    add_verbosity_args(parser)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point returning POSIX exit codes (0 on success, non-zero on error)."""
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    verbosity = verbosity_from_args(args)
+    logger = configure_logging(verbosity)
+
+    wout_target = args.wout
+    if wout_target is None and args.hr is None:
+        wout_target = Path(".")
+
+    try:
+        if wout_target is not None:
+            wout = WoutParser(
+                verbosity=verbosity,
+                strict=args.strict,
+                logger=logger,
+            ).parse_file(wout_target)
+            print(f"[wout] {wout.source}")
+            print(
+                f"  num_wann={wout.num_wann}, num_bands={wout.num_bands}, "
+                f"mp_grid={wout.mp_grid}, num_kpts={wout.num_kpts}"
+            )
+            print(
+                f"  units={wout.source_length_unit} -> {wout.length_unit}, "
+                f"volume={wout.cell_volume} Ang^3, atoms={len(wout.atoms)}"
+            )
+            print(
+                f"  omega_total={wout.omega_total} Ang^2 "
+                f"(I={wout.omega_i}, D={wout.omega_d}, OD={wout.omega_od})"
+            )
+            print(
+                f"  converged: disentanglement={wout.converged_disentanglement}, "
+                f"wannierise={wout.converged_wannierise}, warnings={len(wout.warnings)}"
+            )
+
+        if args.hr is not None:
+            hr = read_hr_dat(
+                args.hr,
+                divide_by_degeneracy=not args.no_degeneracy_division,
+                verbosity=verbosity,
+                logger=logger,
+            )
+            print(f"[hr] {args.hr}")
+            print(
+                f"  num_wann={hr.num_wann}, nrpts={hr.nrpts}, "
+                f"degeneracy_applied={hr.degeneracy_applied}, unit={hr.unit}"
+            )
+            print(
+                f"  r_zero_index={hr.r_zero_index}, "
+                f"max_hermiticity_error={hr.max_hermiticity_error():.3e} eV"
+            )
+    except (QMWannierIOError, OSError) as exc:
+        logger.error("%s", exc)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
