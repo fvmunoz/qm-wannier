@@ -3,8 +3,9 @@
 This module receives already-parsed crystal/Wannier metadata (:class:`WoutData`)
 from the CLI entry point, resolves user-provided high-symmetry k-point labels
 via ``seekpath`` into Wannier90 reciprocal-space coordinates, computes tight-binding
-eigenvalues via vectorized Fourier interpolation + batched Hermitian
-diagonalization, and renders plots via :class:`BandStructurePlotter`.
+eigenvalues (and optional Wannier-projected weights) via vectorized Fourier
+interpolation + batched Hermitian diagonalization, and renders plots via
+:class:`BandStructurePlotter` (``simplePlot`` or ``weightedPlot``).
 
 Units:
     - Energies (``energies``, ``energy_limits``, ``fermi_energy``): **eV**
@@ -12,6 +13,7 @@ Units:
       :math:`(\\mathbf{b}_1, \\mathbf{b}_2, \\mathbf{b}_3)`
     - Cartesian reciprocal coordinates and path distances: **Å^-1**
       (Wannier90 :math:`2\\pi` convention)
+    - Wannier projection weights: dimensionless in :math:`[0, 1]`
 """
 
 from __future__ import annotations
@@ -39,6 +41,12 @@ DEFAULT_ENERGY_LIMITS: tuple[float, float] = (-4.0, 4.0)
 
 DEFAULT_NUM_TICKS: int = 50
 """Default number of k-point subdivisions along the reference high-symmetry leg."""
+
+DEFAULT_COLORMAP: str = "viridis"
+"""Default matplotlib colormap for Wannier-projected weighted band plots."""
+
+DEFAULT_COLOR_LIMITS: tuple[float, float] = (0.0, 1.0)
+"""Default color-scale limits ``(cmin, cmax)`` for Wannier projection weights."""
 
 # Target working-memory ceiling (bytes) per chunk during vectorized H(k) diagonalization.
 _TARGET_CHUNK_BYTES: int = 64 * 1024 * 1024
@@ -107,6 +115,11 @@ class BandStructureResult:
         tick_labels: Display labels for matplotlib x-axis ticks.
         segment_slices: Contiguous slices of ``k_dist`` / ``energies`` per
             connected k-path segment (prevents spurious lines across breaks).
+        weights: Optional Wannier-projected weights
+            :math:`w_n(\\mathbf{k}) = \\sum_{i \\in \\mathcal{S}} |c_{i,n}(\\mathbf{k})|^2`,
+            shape ``(N_k, num_wann)``, dimensionless in ``[0, 1]``.
+        wf_indices_0based: Optional sorted 0-based Python Wannier indices used to
+            compute ``weights``.
     """
 
     k_frac: np.ndarray
@@ -118,6 +131,8 @@ class BandStructureResult:
     tick_positions: list[float]
     tick_labels: list[str]
     segment_slices: list[slice]
+    weights: np.ndarray | None = None
+    wf_indices_0based: tuple[int, ...] | None = None
 
     @property
     def energies_relative(self) -> np.ndarray:
@@ -153,6 +168,74 @@ def parse_kpath_spec(raw: str | Sequence[str]) -> list[list[str]]:
             )
         segments.append(labels)
     return segments
+
+
+def parse_wf_indices(raw: str | Sequence[str | int]) -> tuple[int, ...]:
+    """Parse user-supplied **1-based** Wannier function indices into a sorted unique tuple.
+
+    Supported formats:
+        - Space-separated tokens: ``["1", "2", "12"]`` or ``"1 2 12"``
+        - Comma-separated values: ``"1,2,12"``
+        - Inclusive ranges: ``"1-6"`` or ``"1-3,12"`` -> ``(1, 2, 3, 12)``
+        - Integer sequence: ``[1, 2, 12]``
+
+    Returns:
+        Sorted tuple of unique 1-based Wannier function indices (all ``>= 1``).
+
+    Raises:
+        BandsError: If the input is empty, non-integer, reversed range, or ``< 1``.
+    """
+    if isinstance(raw, str):
+        tokens = re.split(r"[\s,]+", raw.strip())
+    else:
+        tokens = []
+        for item in raw:
+            if isinstance(item, (int, np.integer)) and not isinstance(item, bool):
+                tokens.append(str(int(item)))
+            else:
+                tokens.extend(re.split(r"[\s,]+", str(item).strip()))
+
+    tokens = [tok for tok in tokens if tok]
+    if not tokens:
+        raise BandsError("Empty Wannier function selection (--wf).")
+
+    parsed: list[int] = []
+    for tok in tokens:
+        if "-" in tok and not tok.startswith("-"):
+            parts = tok.split("-")
+            if len(parts) != 2 or not parts[0] or not parts[1]:
+                raise BandsError(
+                    f"Invalid Wannier function range {tok!r} in --wf (expected e.g. '1-6')."
+                )
+            try:
+                lo, hi = int(parts[0]), int(parts[1])
+            except ValueError as exc:
+                raise BandsError(
+                    f"Non-integer Wannier function range {tok!r} in --wf."
+                ) from exc
+            if lo < 1 or hi < 1:
+                raise BandsError(
+                    f"Wannier function indices (--wf) are 1-based and must be >= 1; got {tok!r}."
+                )
+            if lo > hi:
+                raise BandsError(
+                    f"Invalid descending Wannier function range {tok!r} in --wf."
+                )
+            parsed.extend(range(lo, hi + 1))
+        else:
+            try:
+                val = int(tok)
+            except ValueError as exc:
+                raise BandsError(
+                    f"Non-integer Wannier function index {tok!r} in --wf."
+                ) from exc
+            if val < 1:
+                raise BandsError(
+                    f"Wannier function indices (--wf) are 1-based and must be >= 1; got {val}."
+                )
+            parsed.append(val)
+
+    return tuple(sorted(set(parsed)))
 
 
 def _is_gamma_alias(label: str) -> bool:
@@ -406,13 +489,14 @@ def build_kpath_mesh(
     )
 
 
-def diagonalize_hr_kpoints(
+def compute_hr_bands_and_weights(
     hr: HRData,
     k_frac: np.ndarray,
     *,
+    wf_indices_0based: Sequence[int] | None = None,
     chunk_size: int | None = None,
-) -> np.ndarray:
-    """Compute tight-binding eigenvalues :math:`E_n(\\mathbf{k})` in **eV** (vectorized & chunked).
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Compute tight-binding eigenvalues (eV) and optional Wannier-projected weights.
 
     Evaluates:
 
@@ -421,20 +505,23 @@ def diagonalize_hr_kpoints(
         H_{mn}(\\mathbf{k}) = \\sum_{\\mathbf{R}} \\frac{H_{mn}(\\mathbf{R})}{g(\\mathbf{R})} e^{i 2\\pi \\mathbf{k} \\cdot \\mathbf{R}}
 
     using BLAS ``zgemm`` matrix multiplication for the Fourier sum and batched
-    LAPACK ``np.linalg.eigvalsh`` for Hermitian diagonalization. Processing in
-    memory-bounded k-point chunks keeps peak RAM controlled even for large
-    Wannier manifolds (:math:`N_W \\gtrsim 100`) and dense k-meshes.
+    LAPACK ``eigvalsh`` (when ``wf_indices_0based`` is ``None``) or ``eigh``
+    (when projected weights are requested). For weights, each chunk reduces
+    :math:`w_n(\\mathbf{k}) = \\sum_{i \\in \\mathcal{S}} |c_{i,n}(\\mathbf{k})|^2`
+    immediately so full ``(N_k, N_W, N_W)`` eigenvector arrays are never retained
+    in memory.
 
     Args:
         hr: Real-space Hamiltonian loaded via :func:`qm_wannier.io.read_hr_dat`.
         k_frac: Fractional k-points, shape ``(N_k, 3)``.
-        chunk_size: Optional number of k-points per BLAS/LAPACK batch. When
-            omitted, chosen automatically to keep the per-chunk Hamiltonian
-            buffer under ~64 MB.
+        wf_indices_0based: Optional 0-based Python indices of Wannier functions
+            to sum squared eigenvector amplitudes over.
+        chunk_size: Optional number of k-points per BLAS/LAPACK batch.
 
     Returns:
-        Real eigenvalues array of shape ``(N_k, hr.num_wann)`` in **eV**,
-        sorted ascending per k-point.
+        Tuple ``(eigenvalues, weights)`` where ``eigenvalues`` has shape
+        ``(N_k, hr.num_wann)`` in **eV**, and ``weights`` is ``None`` or an
+        array of shape ``(N_k, hr.num_wann)`` in ``[0, 1]``.
     """
     k_arr = np.asarray(k_frac, dtype=np.float64)
     if k_arr.ndim != 2 or k_arr.shape[1] != 3:
@@ -442,8 +529,20 @@ def diagonalize_hr_kpoints(
 
     n_k = k_arr.shape[0]
     nw = hr.num_wann
+
+    wf_idx_arr: np.ndarray | None = None
+    if wf_indices_0based is not None:
+        wf_idx_arr = np.asarray(wf_indices_0based, dtype=np.int64)
+        if wf_idx_arr.size == 0:
+            raise BandsError("wf_indices_0based cannot be empty.")
+        if np.any(wf_idx_arr < 0) or np.any(wf_idx_arr >= nw):
+            raise BandsError(
+                f"0-based Wannier indices {wf_idx_arr.tolist()} out of range 0..{nw - 1}."
+            )
+
     if n_k == 0:
-        return np.empty((0, nw), dtype=np.float64)
+        empty = np.empty((0, nw), dtype=np.float64)
+        return empty, (empty.copy() if wf_idx_arr is not None else None)
 
     # Use weighted hoppings H(R)/g(R) regardless of how hr was loaded.
     h_r_flat = np.ascontiguousarray(
@@ -453,12 +552,15 @@ def diagonalize_hr_kpoints(
     r_vecs_t = np.ascontiguousarray(hr.r_vectors.T, dtype=np.float64)  # (3, nrpts)
 
     if chunk_size is None:
-        bytes_per_k = max(1, (nw * nw + hr.nrpts) * 16)
+        # eigh requires ~2x workspace compared to eigvalsh.
+        factor = 32 if wf_idx_arr is not None else 16
+        bytes_per_k = max(1, (nw * nw + hr.nrpts) * factor)
         chunk_size = max(1, min(n_k, _TARGET_CHUNK_BYTES // bytes_per_k))
     elif chunk_size <= 0:
         raise BandsError(f"chunk_size must be positive, got {chunk_size}.")
 
     eigenvalues = np.empty((n_k, nw), dtype=np.float64)
+    weights = np.empty((n_k, nw), dtype=np.float64) if wf_idx_arr is not None else None
     two_pi = 2.0 * np.pi
 
     for start in range(0, n_k, chunk_size):
@@ -473,10 +575,38 @@ def diagonalize_hr_kpoints(
 
         # BLAS zgemm: (K_c, nrpts) @ (nrpts, nw^2) -> (K_c, nw, nw)
         h_k = (phases @ h_r_flat).reshape(stop - start, nw, nw)
-        # Symmetrize to cancel any sub-ulp asymmetry before batched Hermitian eigvalsh.
+        # Symmetrize to cancel any sub-ulp asymmetry before batched Hermitian diagonalization.
         h_k = 0.5 * (h_k + h_k.conj().swapaxes(-1, -2))
-        eigenvalues[start:stop] = np.linalg.eigvalsh(h_k)
 
+        if wf_idx_arr is None:
+            eigenvalues[start:stop] = np.linalg.eigvalsh(h_k)
+        else:
+            evals_c, evecs_c = np.linalg.eigh(h_k)
+            eigenvalues[start:stop] = evals_c
+            # evecs_c[:, i, n] is the i-th Wannier component of the n-th eigenstate.
+            sub = evecs_c[:, wf_idx_arr, :]  # (K_c, len(wf), nw)
+            assert weights is not None
+            weights[start:stop] = np.sum(
+                sub.real * sub.real + sub.imag * sub.imag,
+                axis=1,
+            )
+
+    return eigenvalues, weights
+
+
+def diagonalize_hr_kpoints(
+    hr: HRData,
+    k_frac: np.ndarray,
+    *,
+    chunk_size: int | None = None,
+) -> np.ndarray:
+    """Compute tight-binding eigenvalues :math:`E_n(\\mathbf{k})` in **eV** (vectorized & chunked)."""
+    eigenvalues, _ = compute_hr_bands_and_weights(
+        hr,
+        k_frac,
+        wf_indices_0based=None,
+        chunk_size=chunk_size,
+    )
     return eigenvalues
 
 
@@ -534,9 +664,12 @@ class BandPlotConfig:
     """Validated configuration for the ``bands`` calculation and plotting workflow.
 
     Units:
-        - ``energy_limits``: ``(emin, emax)`` in **eV** (defaults to ``(-4.0, 4.0)`` eV when plotted).
+        - ``energy_limits``: ``(emin, emax)`` in **eV** (defaults to ``(-4.0, 4.0)`` eV).
         - ``fermi_energy``: Fermi level in **eV** (resolved from ``.wout`` or defaulted to ``0.0`` eV with warning).
         - ``num_ticks``: Number of k-point intervals along the reference leg (defaults to ``50``).
+        - ``wf_indices_1based``: Optional tuple of **1-based** user Wannier indices (from ``--wf``).
+        - ``colormap``: Matplotlib colormap name for weighted plots (defaults to ``"viridis"``).
+        - ``color_limits``: ``(cmin, cmax)`` saturation limits for weighted plots (defaults to ``(0.0, 1.0)``).
     """
 
     wout: WoutData | None = None
@@ -547,11 +680,23 @@ class BandPlotConfig:
     energy_limits: tuple[float, float] | None = None
     num_ticks: int | None = None
     fermi_energy: float | None = None
+    wf_raw: str | Sequence[str | int] | None = None
+    wf_indices_1based: tuple[int, ...] | None = field(default=None, init=False)
+    colormap: str | None = None
+    color_limits: tuple[float, float] | None = None
+    savefig: Path | None = None
     divide_by_degeneracy: bool = True
     verbosity: int = 0
 
     def __post_init__(self) -> None:
         self.validate()
+
+    @property
+    def wf_indices_0based(self) -> tuple[int, ...] | None:
+        """Return 0-based Python Wannier indices corresponding to ``wf_indices_1based``."""
+        if self.wf_indices_1based is None:
+            return None
+        return tuple(idx - 1 for idx in self.wf_indices_1based)
 
     def validate(self) -> None:
         """Validate option combinations and physical constraints."""
@@ -595,6 +740,18 @@ class BandPlotConfig:
                 f"Invalid number of ticks ({self.num_ticks}): must be a positive integer."
             )
 
+        if self.wf_raw is not None:
+            self.wf_indices_1based = parse_wf_indices(self.wf_raw)
+        else:
+            self.wf_indices_1based = None
+
+        if self.color_limits is not None:
+            cmin, cmax = self.color_limits
+            if cmin >= cmax:
+                raise BandsError(
+                    f"Invalid color limits ({cmin}, {cmax}): CMIN must be strictly less than CMAX."
+                )
+
 
 class BandStructureCalculator:
     """Vectorized tight-binding band-structure calculator from ``HRData`` and ``ResolvedKPath``."""
@@ -621,6 +778,22 @@ class BandStructureCalculator:
                 "BandStructureCalculator requires a ResolvedKPath (resolve via seekpath first)."
             )
 
+        wf_1based = self.config.wf_indices_1based
+        wf_0based = self.config.wf_indices_0based
+        if wf_1based is not None:
+            assert wf_0based is not None
+            if wf_1based[-1] > self.hr.num_wann:
+                raise BandsError(
+                    f"Wannier function index {wf_1based[-1]} exceeds num_wann={self.hr.num_wann} "
+                    f"(valid 1-based range: 1..{self.hr.num_wann})."
+                )
+            # Print 1-based (user) -> 0-based (Python) index mapping unless -q was requested.
+            if self.config.verbosity >= 0:
+                print(
+                    f"Wannier functions (1-based -> 0-based Python): "
+                    f"{list(wf_1based)} -> {list(wf_0based)}"
+                )
+
         num_ticks = (
             self.config.num_ticks
             if self.config.num_ticks is not None
@@ -631,7 +804,11 @@ class BandStructureCalculator:
         k_frac, k_cart, k_dist, tick_positions, tick_labels, segment_slices = (
             build_kpath_mesh(self.resolved_kpath, num_ticks=num_ticks)
         )
-        energies = diagonalize_hr_kpoints(self.hr, k_frac)
+        energies, weights = compute_hr_bands_and_weights(
+            self.hr,
+            k_frac,
+            wf_indices_0based=wf_0based,
+        )
         fermi_energy, fermi_known = resolve_fermi_energy(
             self.config,
             self.wout,
@@ -640,12 +817,13 @@ class BandStructureCalculator:
 
         elapsed = time.perf_counter() - t0
         self.logger.info(
-            "Computed bands: %d k-points x %d Wannier bands (nticks=%d, path=%.4f Ang^-1) in %.3f s "
-            "[E_min=%.4f, E_max=%.4f eV].",
+            "Computed bands: %d k-points x %d Wannier bands (nticks=%d, path=%.4f Ang^-1, weighted=%s) "
+            "in %.3f s [E_min=%.4f, E_max=%.4f eV].",
             k_frac.shape[0],
             self.hr.num_wann,
             num_ticks,
             float(k_dist[-1]),
+            weights is not None,
             elapsed,
             float(np.min(energies)),
             float(np.max(energies)),
@@ -661,11 +839,13 @@ class BandStructureCalculator:
             tick_positions=tick_positions,
             tick_labels=tick_labels,
             segment_slices=segment_slices,
+            weights=weights,
+            wf_indices_0based=wf_0based,
         )
 
 
 class BandStructurePlotter:
-    """Matplotlib band-structure plotter."""
+    """Matplotlib band-structure plotter supporting plain and Wannier-weighted bands."""
 
     def __init__(
         self,
@@ -682,16 +862,71 @@ class BandStructurePlotter:
         self.resolved_kpath = resolved_kpath
         self.logger = configure_logging(config.verbosity, logger=logger)
 
+    def _decorate_axes(self, ax: Axes, *, emin: float, emax: float) -> None:
+        """Apply shared high-symmetry guides, Fermi line, limits, ticks, and labels."""
+        res = self.result
+        for pos, lbl in zip(res.tick_positions, res.tick_labels):
+            is_break = "|" in lbl
+            ax.axvline(
+                pos,
+                color="black" if is_break else "0.55",
+                linewidth=1.1 if is_break else 0.7,
+                linestyle="-" if is_break else "--",
+                alpha=0.85 if is_break else 0.7,
+            )
+
+        if res.fermi_energy_known:
+            ax.axhline(0.0, color="crimson", linestyle="--", linewidth=0.9, alpha=0.85)
+
+        ax.set_xticks(res.tick_positions)
+        ax.set_xticklabels(res.tick_labels)
+        ax.set_xlim(float(res.k_dist[0]), float(res.k_dist[-1]))
+        ax.set_ylim(emin, emax)
+        ax.set_ylabel(r"$E - E_F$ (eV)" if res.fermi_energy_known else r"$E$ (eV)")
+        ax.set_xlabel("Wavevector")
+        ax.tick_params(direction="in", top=True, right=True)
+
+        if self.resolved_kpath is not None:
+            ax.set_title(
+                f"Band Structure ({self.resolved_kpath.spacegroup_international}, "
+                f"{self.resolved_kpath.bravais_lattice_extended})"
+            )
+
+    def _finalize_figure(
+        self,
+        fig: Figure,
+        *,
+        show: bool,
+        block: bool,
+    ) -> None:
+        """Save figure to ``config.savefig`` if given, otherwise display via ``fig.show()``."""
+        import matplotlib.pyplot as plt
+
+        if self.config.savefig is not None:
+            out_path = Path(self.config.savefig)
+            if out_path.parent and not out_path.parent.exists():
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+            fig.savefig(out_path, dpi=300, bbox_inches="tight")
+            self.logger.info("Saved band-structure figure to: %s", out_path)
+            plt.close(fig)
+            return
+
+        if show:
+            fig.show()
+            if block:
+                plt.show(block=True)
+
     def simplePlot(
         self,
         *,
         show: bool = True,
         block: bool = False,
     ) -> tuple[Figure, Axes]:
-        """Render a clean electronic band-structure plot and display it via ``fig.show()``.
+        """Render a plain electronic band-structure plot, saving or displaying it.
 
-        When ``block=True`` (used by the standalone CLI), blocks via
-        ``plt.show(block=True)`` so the plot window stays open until closed by the user.
+        If ``config.savefig`` is set, saves the figure to that path instead of
+        displaying it. Otherwise calls ``fig.show()`` (and ``plt.show(block=True)``
+        when ``block=True``).
         """
         import matplotlib.pyplot as plt
 
@@ -714,35 +949,7 @@ class BandStructurePlotter:
                 linewidth=1.1,
             )
 
-        # Vertical high-symmetry guide lines (darker at disconnected segment breaks).
-        for pos, lbl in zip(res.tick_positions, res.tick_labels):
-            is_break = "|" in lbl
-            ax.axvline(
-                pos,
-                color="black" if is_break else "0.55",
-                linewidth=1.1 if is_break else 0.7,
-                linestyle="-" if is_break else "--",
-                alpha=0.85 if is_break else 0.7,
-            )
-
-        # Horizontal Fermi-level reference line at E - E_F = 0 eV.
-        if res.fermi_energy_known:
-            ax.axhline(0.0, color="crimson", linestyle="--", linewidth=0.9, alpha=0.85)
-
-        ax.set_xticks(res.tick_positions)
-        ax.set_xticklabels(res.tick_labels)
-        ax.set_xlim(float(res.k_dist[0]), float(res.k_dist[-1]))
-        ax.set_ylim(emin, emax)
-        ax.set_ylabel(r"$E - E_F$ (eV)" if res.fermi_energy_known else r"$E$ (eV)")
-        ax.set_xlabel("Wavevector")
-        ax.tick_params(direction="in", top=True, right=True)
-
-        if self.resolved_kpath is not None:
-            ax.set_title(
-                f"Band Structure ({self.resolved_kpath.spacegroup_international}, "
-                f"{self.resolved_kpath.bravais_lattice_extended})"
-            )
-
+        self._decorate_axes(ax, emin=emin, emax=emax)
         fig.tight_layout()
         self.logger.info(
             "Prepared simplePlot (elim=(%.2f, %.2f) eV, E_F=%.4f eV [known=%s]).",
@@ -752,11 +959,120 @@ class BandStructurePlotter:
             res.fermi_energy_known,
         )
 
-        if show:
-            fig.show()
-            if block:
-                plt.show(block=True)
+        self._finalize_figure(fig, show=show, block=block)
+        return fig, ax
 
+    def weightedPlot(
+        self,
+        *,
+        show: bool = True,
+        block: bool = False,
+    ) -> tuple[Figure, Axes]:
+        """Render a color-weighted band-structure plot mapped by Wannier orbital weight.
+
+        Colors each band segment by
+        :math:`w_n(\\mathbf{k}) = \\sum_{i \\in \\mathcal{S}} |c_{i,n}(\\mathbf{k})|^2`
+        using a weight-sorted :class:`matplotlib.collections.LineCollection` so
+        high-weight states render cleanly on top of low-weight background bands.
+        """
+        import matplotlib as mpl
+        import matplotlib.pyplot as plt
+        from matplotlib.collections import LineCollection
+        from matplotlib.colors import Normalize
+
+        res = self.result
+        if res.weights is None:
+            raise BandsError(
+                "weightedPlot requires Wannier-projected weights; specify --wf "
+                "or compute weights in BandStructureCalculator."
+            )
+
+        emin, emax = (
+            self.config.energy_limits
+            if self.config.energy_limits is not None
+            else DEFAULT_ENERGY_LIMITS
+        )
+        cmin, cmax = (
+            self.config.color_limits
+            if self.config.color_limits is not None
+            else DEFAULT_COLOR_LIMITS
+        )
+        cmap_name = (
+            self.config.colormap
+            if self.config.colormap is not None
+            else DEFAULT_COLORMAP
+        )
+        if cmap_name not in mpl.colormaps:
+            raise BandsError(
+                f"Unknown matplotlib colormap {cmap_name!r}. "
+                "Use a valid matplotlib colormap name (e.g. 'viridis', 'plasma', 'inferno', 'coolwarm', 'jet')."
+            )
+
+        y_bands = res.energies_relative
+        weights = res.weights
+        num_bands = y_bands.shape[1]
+
+        # Build line segments [(x_i, y_i), (x_{i+1}, y_{i+1})] per connected k-segment.
+        seg_arrays: list[np.ndarray] = []
+        weight_arrays: list[np.ndarray] = []
+        for seg_slice in res.segment_slices:
+            x = res.k_dist[seg_slice]
+            if x.size < 2:
+                continue
+            y = y_bands[seg_slice, :]  # (L, N_W)
+            w = weights[seg_slice, :]  # (L, N_W)
+
+            x0 = np.broadcast_to(x[:-1, np.newaxis], (x.size - 1, num_bands))
+            x1 = np.broadcast_to(x[1:, np.newaxis], (x.size - 1, num_bands))
+            p0 = np.stack([x0, y[:-1, :]], axis=-1)  # (L-1, N_W, 2)
+            p1 = np.stack([x1, y[1:, :]], axis=-1)  # (L-1, N_W, 2)
+            segs = np.stack([p0, p1], axis=-2).reshape(-1, 2, 2)
+            w_mid = (0.5 * (w[:-1, :] + w[1:, :])).reshape(-1)
+
+            seg_arrays.append(segs)
+            weight_arrays.append(w_mid)
+
+        all_segs = np.concatenate(seg_arrays, axis=0)
+        all_weights = np.concatenate(weight_arrays, axis=0)
+
+        # Draw higher-weight segments last so projected states sit visually on top.
+        order = np.argsort(all_weights, kind="mergesort")
+        lc = LineCollection(
+            all_segs[order],
+            cmap=mpl.colormaps[cmap_name],
+            norm=Normalize(vmin=cmin, vmax=cmax, clip=True),
+            linewidths=1.4,
+        )
+        lc.set_array(all_weights[order])
+
+        fig, ax = plt.subplots(figsize=(8.0, 5.2))
+        ax.add_collection(lc)
+        self._decorate_axes(ax, emin=emin, emax=emax)
+
+        cbar = fig.colorbar(lc, ax=ax, pad=0.02)
+        if self.config.wf_indices_1based is not None:
+            wf_str = ",".join(str(i) for i in self.config.wf_indices_1based)
+            if len(wf_str) > 24:
+                wf_str = f"{len(self.config.wf_indices_1based)} WFs"
+            cbar.set_label(f"Wannier weight (WF: {wf_str})")
+        else:
+            cbar.set_label("Wannier projection weight")
+
+        fig.tight_layout()
+        self.logger.info(
+            "Prepared weightedPlot (elim=(%.2f, %.2f) eV, E_F=%.4f eV [known=%s], "
+            "cmap=%s, clim=(%.3f, %.3f), max_weight=%.4f).",
+            emin,
+            emax,
+            res.fermi_energy,
+            res.fermi_energy_known,
+            cmap_name,
+            cmin,
+            cmax,
+            float(np.max(weights)) if weights.size else 0.0,
+        )
+
+        self._finalize_figure(fig, show=show, block=block)
         return fig, ax
 
 
@@ -776,8 +1092,9 @@ def run_bands_workflow(
     - If ``config.hr_path`` is set (with a valid ``kpath``), resolves the
       high-symmetry k-point labels via ``seekpath`` using ``config.wout``,
       loads ``_hr.dat``, validates ``num_wann`` against ``config.wout``,
-      computes eigenvalues with :class:`BandStructureCalculator`, and renders
-      them via :meth:`BandStructurePlotter.simplePlot`.
+      computes eigenvalues (and weights when ``--wf`` is given), and renders
+      via :meth:`BandStructurePlotter.weightedPlot` (when ``--wf`` is set) or
+      :meth:`BandStructurePlotter.simplePlot` otherwise.
     """
     config.validate()
     log = configure_logging(config.verbosity, logger=logger)
@@ -834,5 +1151,8 @@ def run_bands_workflow(
         resolved_kpath=resolved_kpath,
         logger=log,
     )
-    fig, ax = plotter.simplePlot(show=show, block=block)
+    if config.wf_indices_1based is not None:
+        fig, ax = plotter.weightedPlot(show=show, block=block)
+    else:
+        fig, ax = plotter.simplePlot(show=show, block=block)
     return result, fig, ax

@@ -59,6 +59,14 @@ class WoutConflictError(WoutParseError):
     """Raised when multiple ``.wout`` files describe different physical systems."""
 
 
+class WinParseError(QMWannierIOError):
+    """Raised when parsing ``seedname.win`` fails in strict mode or fatally."""
+
+
+class VaspParseError(QMWannierIOError):
+    """Raised when parsing a VASP file (e.g., ``OUTCAR``) fails in strict mode or fatally."""
+
+
 class HRDatParseError(QMWannierIOError):
     """Raised when ``seedname_hr.dat`` is malformed, truncated, or inconsistent."""
 
@@ -235,6 +243,38 @@ class WoutData:
     fermi_energy: float | None = None
     converged_disentanglement: bool | None = None
     converged_wannierise: bool | None = None
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class WinData:
+    """Structured data parsed from a Wannier90 ``seedname.win`` file.
+
+    Attributes:
+        source: Source ``.win`` file path if loaded from disk.
+        fermi_energy: Fermi energy in **eV**, or ``None`` if not specified.
+        warnings: Diagnostic warnings collected during parsing.
+    """
+
+    source: Path | None = None
+    fermi_energy: float | None = None
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class VaspData:
+    """Structured data parsed from a VASP output file (e.g., ``OUTCAR``).
+
+    Attributes:
+        source: Source VASP file path if loaded from disk.
+        fermi_energy: Last reported Fermi energy in **eV**, or ``None`` if absent.
+        fermi_occurrences: Number of ``E-fermi`` lines encountered.
+        warnings: Diagnostic warnings collected during parsing.
+    """
+
+    source: Path | None = None
+    fermi_energy: float | None = None
+    fermi_occurrences: int = 0
     warnings: list[str] = field(default_factory=list)
 
 
@@ -1273,6 +1313,247 @@ def _compare_wout_noncritical(
         )
 
     return diffs
+
+
+# ---------------------------------------------------------------------------
+# WinParser (Wannier90 seedname.win) and VaspParser (VASP OUTCAR)
+# ---------------------------------------------------------------------------
+
+
+class WinParser:
+    """Defensive Wannier90 ``seedname.win`` parser using two-stage regexes.
+
+    Currently extracts ``fermi_energy`` (in **eV**), stripping Wannier90 ``!``
+    and ``#`` comments and ignoring keys such as ``fermi_energy_min``,
+    ``fermi_energy_max``, and ``fermi_energy_step``.
+    """
+
+    _RULE_FERMI_ENERGY = _RegexRule(
+        name="win_fermi_energy",
+        match_re=re.compile(r"\bfermi_energy\b(?!_)", re.IGNORECASE),
+        parse_re=re.compile(
+            rf"\bfermi_energy\b(?!_)\s*(?:=|:|\s)\s*(?P<value>{_FLOAT_RE})",
+            re.IGNORECASE,
+        ),
+    )
+
+    def __init__(
+        self,
+        *,
+        verbosity: int = 0,
+        strict: bool = False,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self.verbosity = verbosity
+        self.strict = strict
+        self.logger = configure_logging(verbosity, logger=logger)
+
+    @staticmethod
+    def _strip_comments(line: str) -> str:
+        """Strip Wannier90 inline comments starting at ``!`` or ``#``."""
+        for marker in ("!", "#"):
+            idx = line.find(marker)
+            if idx != -1:
+                line = line[:idx]
+        return line
+
+    def parse_file(self, path: str | Path) -> WinData:
+        """Parse a Wannier90 ``seedname.win`` file from disk."""
+        file_path = Path(path)
+        self.logger.info("Parsing Wannier90 .win file: %s", file_path)
+        with file_path.open("r", encoding="utf-8", errors="replace") as fh:
+            return self.parse_lines(fh, source=file_path)
+
+    def parse_lines(
+        self,
+        lines: Iterable[str],
+        *,
+        source: Path | None = None,
+    ) -> WinData:
+        """Parse Wannier90 ``.win`` content from any line iterable."""
+        data = WinData(source=source)
+        occurrences = 0
+
+        for lineno, raw_line in enumerate(lines, start=1):
+            clean = self._strip_comments(raw_line)
+            if not self._RULE_FERMI_ENERGY.match_re.search(clean):
+                continue
+
+            self.logger.debug(
+                "Line %d triggered Stage-1 rule '%s': %s",
+                lineno,
+                self._RULE_FERMI_ENERGY.name,
+                clean.strip(),
+            )
+            match = self._RULE_FERMI_ENERGY.parse_re.search(clean)
+            if match is None:
+                msg = (
+                    f"Line {lineno}: matched Stage-1 trigger '{self._RULE_FERMI_ENERGY.name}' "
+                    f"but failed Stage-2 parse: {raw_line.strip()!r}"
+                )
+                data.warnings.append(msg)
+                self.logger.warning("%s", msg)
+                if self.strict:
+                    raise WinParseError(msg)
+                continue
+
+            data.fermi_energy = _parse_float(match.group("value"))
+            occurrences += 1
+            self.logger.debug(
+                "Line %d parsed fermi_energy=%.6f eV",
+                lineno,
+                data.fermi_energy,
+            )
+
+        if occurrences > 1:
+            msg = (
+                f"Multiple fermi_energy entries ({occurrences}) found in "
+                f"{source or '<lines>'}; using last value ({data.fermi_energy} eV)."
+            )
+            data.warnings.append(msg)
+            self.logger.warning("%s", msg)
+
+        self.logger.info(
+            "Parsed .win summary: fermi_energy=%s eV, warnings=%d",
+            f"{data.fermi_energy:.6f}" if data.fermi_energy is not None else "None",
+            len(data.warnings),
+        )
+        return data
+
+    def read_fermi_energy(self, path: str | Path) -> float | None:
+        """Return ``fermi_energy`` (in **eV**) parsed from ``path``, or ``None`` if absent."""
+        return self.parse_file(path).fermi_energy
+
+
+class VaspParser:
+    """Defensive VASP file parser using two-stage regexes.
+
+    Currently parses VASP ``OUTCAR`` files to extract the last reported
+    ``E-fermi`` value (in **eV**).
+    """
+
+    _RULE_E_FERMI = _RegexRule(
+        name="vasp_e_fermi",
+        match_re=re.compile(r"\bE-fermi\b", re.IGNORECASE),
+        parse_re=re.compile(
+            rf"\bE-fermi\s*:\s*(?P<value>{_FLOAT_RE})",
+            re.IGNORECASE,
+        ),
+    )
+
+    def __init__(
+        self,
+        *,
+        verbosity: int = 0,
+        strict: bool = False,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self.verbosity = verbosity
+        self.strict = strict
+        self.logger = configure_logging(verbosity, logger=logger)
+
+    def parse_outcar(self, path: str | Path) -> VaspData:
+        """Parse a VASP ``OUTCAR`` file from disk."""
+        file_path = Path(path)
+        self.logger.info("Parsing VASP OUTCAR file: %s", file_path)
+        with file_path.open("r", encoding="utf-8", errors="replace") as fh:
+            return self.parse_outcar_lines(fh, source=file_path)
+
+    def parse_outcar_lines(
+        self,
+        lines: Iterable[str],
+        *,
+        source: Path | None = None,
+    ) -> VaspData:
+        """Parse VASP ``OUTCAR`` content from any line iterable, keeping the last ``E-fermi``."""
+        data = VaspData(source=source)
+
+        for lineno, line in enumerate(lines, start=1):
+            if not self._RULE_E_FERMI.match_re.search(line):
+                continue
+
+            self.logger.debug(
+                "Line %d triggered Stage-1 rule '%s': %s",
+                lineno,
+                self._RULE_E_FERMI.name,
+                line.strip(),
+            )
+            match = self._RULE_E_FERMI.parse_re.search(line)
+            if match is None:
+                msg = (
+                    f"Line {lineno}: matched Stage-1 trigger '{self._RULE_E_FERMI.name}' "
+                    f"but failed Stage-2 parse: {line.strip()!r}"
+                )
+                data.warnings.append(msg)
+                self.logger.warning("%s", msg)
+                if self.strict:
+                    raise VaspParseError(msg)
+                continue
+
+            data.fermi_energy = _parse_float(match.group("value"))
+            data.fermi_occurrences += 1
+            self.logger.debug(
+                "Line %d parsed E-fermi=%.6f eV (occurrence #%d)",
+                lineno,
+                data.fermi_energy,
+                data.fermi_occurrences,
+            )
+
+        self.logger.info(
+            "Parsed VASP OUTCAR summary: fermi_energy=%s eV (occurrences=%d), warnings=%d",
+            f"{data.fermi_energy:.6f}" if data.fermi_energy is not None else "None",
+            data.fermi_occurrences,
+            len(data.warnings),
+        )
+        return data
+
+    def parse_file(self, path: str | Path) -> VaspData:
+        """Dispatch VASP file parsing by filename (currently ``OUT*`` / ``OUTCAR``)."""
+        file_path = Path(path)
+        if "OUT" in file_path.name:
+            return self.parse_outcar(file_path)
+        raise VaspParseError(
+            f"Unsupported VASP file {file_path!r}: expected a filename containing 'OUT' (e.g. OUTCAR)."
+        )
+
+    def read_fermi_energy(self, path: str | Path) -> float | None:
+        """Return the last ``E-fermi`` (in **eV**) parsed from ``path``, or ``None`` if absent."""
+        return self.parse_file(path).fermi_energy
+
+
+def read_fermi_from_file(
+    path: str | Path,
+    *,
+    verbosity: int = 0,
+    strict: bool = False,
+    logger: logging.Logger | None = None,
+) -> float | None:
+    """Extract Fermi energy (in **eV**) from a Wannier90 ``.win`` or VASP ``OUT*`` file.
+
+    Format detection:
+        - Extension ``.win`` -> :class:`WinParser`
+        - Filename containing ``"OUT"`` -> :class:`VaspParser`
+
+    Returns ``None`` if the file is valid but does not contain a Fermi level.
+    Raises :class:`QMWannierIOError` if the file format is unrecognized.
+    """
+    file_path = Path(path)
+    if file_path.suffix.lower() == ".win":
+        return WinParser(
+            verbosity=verbosity,
+            strict=strict,
+            logger=logger,
+        ).read_fermi_energy(file_path)
+    if "OUT" in file_path.name:
+        return VaspParser(
+            verbosity=verbosity,
+            strict=strict,
+            logger=logger,
+        ).read_fermi_energy(file_path)
+    raise QMWannierIOError(
+        f"Cannot determine Fermi-level file type for {file_path!r}: "
+        "expected a Wannier90 '.win' file or a VASP file containing 'OUT' (e.g., OUTCAR)."
+    )
 
 
 # ---------------------------------------------------------------------------
