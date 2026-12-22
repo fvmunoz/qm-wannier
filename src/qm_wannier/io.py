@@ -19,7 +19,7 @@ import argparse
 import logging
 import re
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TextIO
@@ -127,22 +127,30 @@ def configure_logging(
     return target
 
 
-def add_verbosity_args(parser: argparse.ArgumentParser) -> None:
-    """Add standard mutually exclusive ``-q`` / ``-v`` / ``-vv`` flags."""
+def add_verbosity_args(
+    parser: argparse.ArgumentParser,
+    *,
+    suppress_default: bool = False,
+) -> None:
+    """Add standard mutually exclusive ``-q`` / ``-v`` / ``-vv`` flags.
+
+    Pass ``suppress_default=True`` on subparsers so flags given before the
+    subcommand are not overwritten by subparser defaults.
+    """
     group = parser.add_mutually_exclusive_group()
-    group.add_argument(
-        "-q",
-        "--quiet",
-        action="store_true",
-        help="Suppress warnings and informational output (ERROR level only).",
-    )
-    group.add_argument(
-        "-v",
-        "--verbose",
-        action="count",
-        default=0,
-        help="Increase diagnostic verbosity (-v for INFO, -vv for DEBUG).",
-    )
+    quiet_kwargs: dict[str, object] = {
+        "action": "store_true",
+        "help": "Suppress warnings and informational output (ERROR level only).",
+    }
+    verbose_kwargs: dict[str, object] = {
+        "action": "count",
+        "default": argparse.SUPPRESS if suppress_default else 0,
+        "help": "Increase diagnostic verbosity (-v for INFO, -vv for DEBUG).",
+    }
+    if suppress_default:
+        quiet_kwargs["default"] = argparse.SUPPRESS
+    group.add_argument("-q", "--quiet", **quiet_kwargs)  # type: ignore[arg-type]
+    group.add_argument("-v", "--verbose", **verbose_kwargs)  # type: ignore[arg-type]
 
 
 def verbosity_from_args(args: argparse.Namespace) -> int:
@@ -450,12 +458,15 @@ class WoutParser:
     _RE_INITIAL_STATE = re.compile(r"^\s*Initial State\s*$")
     _RE_FINAL_STATE = re.compile(r"^\s*Final State\s*$")
     _RE_SUM_CENTRES = re.compile(r"Sum of centres and spreads")
-    _RE_DIS_CONV = re.compile(r"Disentanglement converged", re.IGNORECASE)
+    _RE_DIS_CONV = re.compile(
+        r"(?:Disentanglement convergence criteria satisfied|Disentanglement converged)",
+        re.IGNORECASE,
+    )
     _RE_DIS_MAXITER = re.compile(
         r"Maximum number of disentanglement iterations reached", re.IGNORECASE
     )
     _RE_WAN_CONV = re.compile(
-        r"(?:Wannierisation convergence criteria satisfied|Wannierisation converged|<<<\s+Delta\s*<)",
+        r"(?:Wannierisation convergence criteria satisfied|Wannierisation converged)",
         re.IGNORECASE,
     )
     _RE_WAN_MAXITER = re.compile(
@@ -953,6 +964,19 @@ class WoutParser:
                 )
                 for sym, idx, frac, cart in raw_atoms
             ]
+            for site_num, atom in enumerate(data.atoms, start=1):
+                self.logger.info(
+                    "Atom %2d: %-3s %2d | frac=(%9.5f, %9.5f, %9.5f) | cart=(%9.5f, %9.5f, %9.5f) Ang",
+                    site_num,
+                    atom.symbol,
+                    atom.index,
+                    atom.frac_coords[0],
+                    atom.frac_coords[1],
+                    atom.frac_coords[2],
+                    atom.cart_coords[0],
+                    atom.cart_coords[1],
+                    atom.cart_coords[2],
+                )
 
         wf_scale = _length_scale(spread_unit or main_unit)
 
@@ -1457,108 +1481,3 @@ def read_hr_dat(
         hr.r_zero_index,
     )
     return hr
-
-
-# ---------------------------------------------------------------------------
-# CLI entry point (python -m qm_wannier.io)
-# ---------------------------------------------------------------------------
-
-
-def build_arg_parser() -> argparse.ArgumentParser:
-    """Build the ``argparse`` CLI parser for quick I/O inspection."""
-    parser = argparse.ArgumentParser(
-        prog="python -m qm_wannier.io",
-        description="Inspect Wannier90 seedname.wout and seedname_hr.dat files.",
-    )
-    parser.add_argument(
-        "--wout",
-        nargs="?",
-        const=Path("."),
-        type=Path,
-        default=None,
-        help=(
-            "Path to a Wannier90 .wout file or directory to smart-search. "
-            "If omitted alongside --hr, defaults to smart-searching './'."
-        ),
-    )
-    parser.add_argument(
-        "--hr",
-        type=Path,
-        default=None,
-        help="Path to Wannier90 seedname_hr.dat file to load and summarize.",
-    )
-    parser.add_argument(
-        "--strict",
-        action="store_true",
-        help="Fail immediately on Stage-1/Stage-2 .wout parse mismatches.",
-    )
-    parser.add_argument(
-        "--no-degeneracy-division",
-        action="store_true",
-        help="Keep raw H(R) values in read_hr_dat instead of dividing by g(R).",
-    )
-    add_verbosity_args(parser)
-    return parser
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point returning POSIX exit codes (0 on success, non-zero on error)."""
-    parser = build_arg_parser()
-    args = parser.parse_args(argv)
-    verbosity = verbosity_from_args(args)
-    logger = configure_logging(verbosity)
-
-    wout_target = args.wout
-    if wout_target is None and args.hr is None:
-        wout_target = Path(".")
-
-    try:
-        if wout_target is not None:
-            wout = WoutParser(
-                verbosity=verbosity,
-                strict=args.strict,
-                logger=logger,
-            ).parse_file(wout_target)
-            print(f"[wout] {wout.source}")
-            print(
-                f"  num_wann={wout.num_wann}, num_bands={wout.num_bands}, "
-                f"mp_grid={wout.mp_grid}, num_kpts={wout.num_kpts}"
-            )
-            print(
-                f"  units={wout.source_length_unit} -> {wout.length_unit}, "
-                f"volume={wout.cell_volume} Ang^3, atoms={len(wout.atoms)}"
-            )
-            print(
-                f"  omega_total={wout.omega_total} Ang^2 "
-                f"(I={wout.omega_i}, D={wout.omega_d}, OD={wout.omega_od})"
-            )
-            print(
-                f"  converged: disentanglement={wout.converged_disentanglement}, "
-                f"wannierise={wout.converged_wannierise}, warnings={len(wout.warnings)}"
-            )
-
-        if args.hr is not None:
-            hr = read_hr_dat(
-                args.hr,
-                divide_by_degeneracy=not args.no_degeneracy_division,
-                verbosity=verbosity,
-                logger=logger,
-            )
-            print(f"[hr] {args.hr}")
-            print(
-                f"  num_wann={hr.num_wann}, nrpts={hr.nrpts}, "
-                f"degeneracy_applied={hr.degeneracy_applied}, unit={hr.unit}"
-            )
-            print(
-                f"  r_zero_index={hr.r_zero_index}, "
-                f"max_hermiticity_error={hr.max_hermiticity_error():.3e} eV"
-            )
-    except (QMWannierIOError, OSError) as exc:
-        logger.error("%s", exc)
-        return 1
-
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
