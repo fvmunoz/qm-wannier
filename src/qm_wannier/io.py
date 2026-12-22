@@ -232,6 +232,7 @@ class WoutData:
     omega_d: float | None = None
     omega_od: float | None = None
     omega_total: float | None = None
+    fermi_energy: float | None = None
     converged_disentanglement: bool | None = None
     converged_wannierise: bool | None = None
     warnings: list[str] = field(default_factory=list)
@@ -450,6 +451,17 @@ class WoutParser:
         parse_re=re.compile(
             rf"(?:(?:Spreads|Final\s+Spread|Total\s+Spread)\s*\((?P<unit>Ang|Bohr)\^2\)\s+)?"
             rf"\bOmega[\s_]+(?P<kind>I|D|OD|Total)\s*=\s*(?P<value>{_FLOAT_RE})",
+            re.IGNORECASE,
+        ),
+    )
+    _RULE_FERMI_ENERGY = _RegexRule(
+        name="fermi_energy",
+        match_re=re.compile(
+            r"\bFermi\s+energy\b(?!\s*(?:min|max|step|_))(?:\s*\(eV\))?\s*[:=]",
+            re.IGNORECASE,
+        ),
+        parse_re=re.compile(
+            rf"\bFermi\s+energy(?:\s*\(eV\))?\s*[:=]\s*(?P<value>{_FLOAT_RE})",
             re.IGNORECASE,
         ),
     )
@@ -887,6 +899,13 @@ class WoutParser:
                 raw_omegas[kind] = (_parse_float(m_omega.group("value")), unit_token)
                 continue
 
+            m_ef = self._match_and_parse(
+                self._RULE_FERMI_ENERGY, line, lineno, warnings_list
+            )
+            if m_ef is not None:
+                data.fermi_energy = _parse_float(m_ef.group("value"))
+                continue
+
             # --- Convergence markers ---
             if self._RE_DIS_CONV.search(line):
                 data.converged_disentanglement = True
@@ -1237,6 +1256,12 @@ def _compare_wout_noncritical(
         sc_diff = _compare_optional_scalar(label, a, b, atol=spread_tol, unit="Ang^2")
         if sc_diff:
             diffs.append(sc_diff)
+
+    ef_diff = _compare_optional_scalar(
+        "fermi_energy", ref.fermi_energy, other.fermi_energy, atol=1e-4, unit="eV"
+    )
+    if ef_diff:
+        diffs.append(ef_diff)
 
     if ref.converged_disentanglement != other.converged_disentanglement:
         diffs.append(

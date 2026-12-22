@@ -6,12 +6,22 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from qm_wannier.bands import (
+        DEFAULT_ENERGY_LIMITS,
+        DEFAULT_NUM_TICKS,
         BandPlotConfig,
         BandsError,
         BandStructureCalculator,
         BandStructurePlotter,
+        BandStructureResult,
+        HighSymmetryPoint,
+        ResolvedKPath,
+        build_kpath_mesh,
+        diagonalize_hr_kpoints,
+        normalize_kpoint_label,
         parse_kpath_spec,
         read_band_dat,
+        resolve_fermi_energy,
+        resolve_kpath_with_seekpath,
         run_bands_workflow,
     )
     from qm_wannier.io import (
@@ -55,12 +65,22 @@ _IO_EXPORTS = {
 }
 
 _BANDS_EXPORTS = {
+    "DEFAULT_ENERGY_LIMITS",
+    "DEFAULT_NUM_TICKS",
     "BandPlotConfig",
     "BandsError",
     "BandStructureCalculator",
     "BandStructurePlotter",
+    "BandStructureResult",
+    "HighSymmetryPoint",
+    "ResolvedKPath",
+    "build_kpath_mesh",
+    "diagonalize_hr_kpoints",
+    "normalize_kpoint_label",
     "parse_kpath_spec",
     "read_band_dat",
+    "resolve_fermi_energy",
+    "resolve_kpath_with_seekpath",
     "run_bands_workflow",
 }
 

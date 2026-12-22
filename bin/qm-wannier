@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""Main user-facing CLI for qm-wannier post-processing and diagnostics."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+# Allow running directly from the repository without prior `pip install -e .`.
+try:
+    import qm_wannier  # noqa: F401
+except ImportError:
+    _SRC_DIR = Path(__file__).resolve().parent.parent / "src"
+    if _SRC_DIR.is_dir():
+        sys.path.insert(0, str(_SRC_DIR))
+
+from qm_wannier.bands import BandPlotConfig, BandsError, run_bands_workflow
+from qm_wannier.io import (
+    QMWannierIOError,
+    WoutData,
+    WoutParser,
+    add_verbosity_args,
+    configure_logging,
+    verbosity_from_args,
+)
+
+
+def _add_wout_args(
+    parser: argparse.ArgumentParser,
+    *,
+    suppress_default: bool = False,
+) -> None:
+    """Add ``--wout`` and ``--strict`` options shared across top-level and subcommands."""
+    wout_kwargs: dict[str, object] = {
+        "nargs": "?",
+        "const": Path("."),
+        "type": Path,
+        "default": argparse.SUPPRESS if suppress_default else None,
+        "help": (
+            "Path to a Wannier90 .wout file or directory to smart-search "
+            "(defaults to './' when omitted)."
+        ),
+    }
+    strict_kwargs: dict[str, object] = {
+        "action": "store_true",
+        "help": "Fail immediately on Stage-1/Stage-2 .wout parse mismatches.",
+    }
+    if suppress_default:
+        strict_kwargs["default"] = argparse.SUPPRESS
+    parser.add_argument("--wout", **wout_kwargs)  # type: ignore[arg-type]
+    parser.add_argument("--strict", **strict_kwargs)  # type: ignore[arg-type]
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build the ``argparse`` CLI parser for ``qm-wannier``."""
+    parser = argparse.ArgumentParser(
+        prog="qm-wannier",
+        description=(
+            "Wannier90 post-processing, electronic-structure diagnostics, "
+            "and tight-binding calculations."
+        ),
+    )
+    _add_wout_args(parser)
+    add_verbosity_args(parser)
+
+    subparsers = parser.add_subparsers(
+        dest="command",
+        metavar="{bands}",
+        help="Available post-processing commands.",
+    )
+
+    # --- `bands` subparser ---
+    bands_parser = subparsers.add_parser(
+        "bands",
+        help="Calculate and/or plot electronic band structures.",
+        description=(
+            "Plot electronic band structures from a Wannier90 _hr.dat Hamiltonian "
+            "or a precomputed _band.dat file."
+        ),
+    )
+    source_group = bands_parser.add_mutually_exclusive_group(required=True)
+    source_group.add_argument(
+        "--hr",
+        type=Path,
+        default=None,
+        help="Path to Wannier90 seedname_hr.dat file (requires --kpath).",
+    )
+    source_group.add_argument(
+        "--band-dat",
+        type=Path,
+        default=None,
+        dest="band_dat",
+        help="Path to Wannier90 seedname_band.dat file (must not be combined with --kpath).",
+    )
+    bands_parser.add_argument(
+        "-e",
+        "--elim",
+        "--energy-limits",
+        nargs=2,
+        type=float,
+        metavar=("EMIN", "EMAX"),
+        default=None,
+        dest="energy_limits",
+        help="Energy window limits in eV (two floats: EMIN EMAX; default: -4 4).",
+    )
+    bands_parser.add_argument(
+        "-k",
+        "--kpath",
+        nargs="+",
+        type=str,
+        default=None,
+        metavar="SEG",
+        help=(
+            "High-symmetry k-point path, e.g. G-X-L, 'Gamma-X-M', "
+            "or 'G-X-M G-Y-N' (required with --hr; forbidden with --band-dat)."
+        ),
+    )
+    bands_parser.add_argument(
+        "--nticks",
+        "--num-ticks",
+        type=int,
+        default=None,
+        dest="num_ticks",
+        help="Number of k-point subdivisions along the reference leg (default: 50).",
+    )
+    bands_parser.add_argument(
+        "-f",
+        "--fermi",
+        "--fermi-energy",
+        type=float,
+        default=None,
+        dest="fermi_energy",
+        help="Fermi energy in eV (if omitted, attempts .wout lookup, else warns and uses 0.0 eV).",
+    )
+    bands_parser.add_argument(
+        "--no-degeneracy-division",
+        action="store_true",
+        help="Keep raw H(R) values in read_hr_dat instead of dividing by g(R).",
+    )
+    _add_wout_args(bands_parser, suppress_default=True)
+    add_verbosity_args(bands_parser, suppress_default=True)
+
+    return parser
+
+
+def _parse_wout_if_available(
+    wout_arg: Path | None,
+    *,
+    required: bool,
+    strict: bool,
+    verbosity: int,
+    logger,
+) -> WoutData | None:
+    """Parse ``.wout`` from ``wout_arg`` or via smart search in ``"./"``."""
+    wout_parser = WoutParser(
+        verbosity=verbosity,
+        strict=strict,
+        logger=logger,
+    )
+    if wout_arg is not None:
+        return wout_parser.parse_file(wout_arg)
+
+    try:
+        return wout_parser.parse_file(None)
+    except FileNotFoundError:
+        if required:
+            raise
+        logger.info("No .wout file found in './'; continuing without .wout metadata.")
+        return None
+
+
+def _print_wout_summary(wout: WoutData) -> None:
+    """Print a concise summary of a parsed Wannier90 ``.wout`` file."""
+    print(f"[wout] {wout.source}")
+    print(
+        f"  num_wann={wout.num_wann}, num_bands={wout.num_bands}, "
+        f"mp_grid={wout.mp_grid}, num_kpts={wout.num_kpts}"
+    )
+    print(
+        f"  units={wout.source_length_unit} -> {wout.length_unit}, "
+        f"volume={wout.cell_volume} Ang^3, atoms={len(wout.atoms)}"
+    )
+    print(
+        f"  omega_total={wout.omega_total} Ang^2 "
+        f"(I={wout.omega_i}, D={wout.omega_d}, OD={wout.omega_od})"
+    )
+    print(
+        f"  converged: disentanglement={wout.converged_disentanglement}, "
+        f"wannierise={wout.converged_wannierise}, warnings={len(wout.warnings)}"
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point returning POSIX exit codes (0 on success, non-zero on error)."""
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    verbosity = verbosity_from_args(args)
+    logger = configure_logging(verbosity)
+    strict = bool(getattr(args, "strict", False))
+    wout_arg = getattr(args, "wout", None)
+
+    try:
+        # Parse .wout upfront in main() if provided or discoverable in './'.
+        wout = _parse_wout_if_available(
+            wout_arg,
+            required=(args.command is None),
+            strict=strict,
+            verbosity=verbosity,
+            logger=logger,
+        )
+
+        if args.command == "bands":
+            kpath_raw = " ".join(args.kpath) if args.kpath is not None else None
+            energy_limits = (
+                (float(args.energy_limits[0]), float(args.energy_limits[1]))
+                if args.energy_limits is not None
+                else None
+            )
+            config = BandPlotConfig(
+                wout=wout,
+                hr_path=args.hr,
+                band_dat_path=args.band_dat,
+                kpath_raw=kpath_raw,
+                energy_limits=energy_limits,
+                num_ticks=args.num_ticks,
+                fermi_energy=args.fermi_energy,
+                divide_by_degeneracy=not args.no_degeneracy_division,
+                verbosity=verbosity,
+            )
+            run_bands_workflow(config, show=True, block=True, logger=logger)
+            return 0
+
+        # Default (no subcommand): print parsed .wout summary.
+        assert wout is not None
+        _print_wout_summary(wout)
+    except (QMWannierIOError, BandsError, NotImplementedError, OSError) as exc:
+        logger.error("%s", exc)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
