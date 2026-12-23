@@ -17,6 +17,13 @@ except ImportError:
         sys.path.insert(0, str(_SRC_DIR))
 
 from qm_wannier.bands import BandPlotConfig, BandsError, run_bands_workflow
+from qm_wannier.fermi2d import (
+    DEFAULT_FERMI2D_GRID,
+    Fermi2DConfig,
+    Fermi2DError,
+    FixedAxis,
+    run_fermi2d_workflow,
+)
 from qm_wannier.io import (
     QMWannierIOError,
     WoutData,
@@ -68,7 +75,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     subparsers = parser.add_subparsers(
         dest="command",
-        metavar="{bands}",
+        metavar="{bands,fermi2D}",
         help="Available post-processing commands.",
     )
 
@@ -181,6 +188,130 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     _add_wout_args(bands_parser, suppress_default=True)
     add_verbosity_args(bands_parser, suppress_default=True)
+
+    # --- `fermi2D` subparser ---
+    fermi2d_parser = subparsers.add_parser(
+        "fermi2D",
+        help="Calculate and plot 2D Fermi-surface cross-sections.",
+        description=(
+            "Plot 2D Fermi-surface cuts (plain or Wannier-weighted) on a fixed "
+            "kx, ky, or kz fractional plane (defaults to kz=0)."
+        ),
+    )
+    fermi2d_parser.add_argument(
+        "--hr",
+        type=Path,
+        required=True,
+        help="Path to Wannier90 seedname_hr.dat file.",
+    )
+    plane_group = fermi2d_parser.add_mutually_exclusive_group(required=False)
+    plane_group.add_argument(
+        "--kx",
+        type=float,
+        default=None,
+        help="Fix fractional kx plane (kx, ky, kz).",
+    )
+    plane_group.add_argument(
+        "--ky",
+        type=float,
+        default=None,
+        help="Fix fractional ky plane (kx, ky, kz).",
+    )
+    plane_group.add_argument(
+        "--kz",
+        type=float,
+        default=None,
+        help="Fix fractional kz plane (kx, ky, kz). Default when none given: --kz 0.0.",
+    )
+    fermi2d_parser.add_argument(
+        "--gamma",
+        action="store_true",
+        help="Center the 2D plot around Gamma ([-0.5, 0.5] x [-0.5, 0.5] instead of [0, 1] x [0, 1]).",
+    )
+    fermi2d_parser.add_argument(
+        "--bz",
+        action="store_true",
+        help="Plot a cross-section clipped to the exact 1st Brillouin zone polygon (in Ang^-1).",
+    )
+    fermi2d_parser.add_argument(
+        "--nk",
+        "--grid",
+        nargs="+",
+        type=int,
+        default=None,
+        dest="grid",
+        metavar="N",
+        help=(
+            f"2D k-mesh resolution: one int N (N x N) or two ints NX NY "
+            f"(default: {DEFAULT_FERMI2D_GRID[0]} x {DEFAULT_FERMI2D_GRID[1]})."
+        ),
+    )
+    fermi2d_parser.add_argument(
+        "-f",
+        "--fermi",
+        "--fermi-energy",
+        type=str,
+        default=None,
+        metavar="EF_OR_FILE",
+        dest="fermi_energy",
+        help=(
+            "Fermi energy in eV (float) or path to a Wannier90 .win / VASP OUTCAR file. "
+            "If omitted or absent in the file, falls back to .wout or warns and uses 0.0 eV."
+        ),
+    )
+    color_mode_group = fermi2d_parser.add_mutually_exclusive_group(required=False)
+    color_mode_group.add_argument(
+        "--wf",
+        nargs="+",
+        type=str,
+        default=None,
+        metavar="IDX",
+        help=(
+            "1-based Wannier function indices for color-weighted Fermi-surface plotting "
+            "(e.g. '--wf 1 2 12', '--wf 1,2,12', or '--wf 1-6'). Mutually exclusive with --velocity."
+        ),
+    )
+    color_mode_group.add_argument(
+        "--velocity",
+        "--fermi-velocity",
+        action="store_true",
+        dest="fermi_velocity",
+        help=(
+            "Color the 2D Fermi surface by the energy gradient magnitude |grad_k E| "
+            "(in eV*Ang, exact for non-orthogonal lattices). Mutually exclusive with --wf."
+        ),
+    )
+    fermi2d_parser.add_argument(
+        "--cmap",
+        "--colormap",
+        type=str,
+        default=None,
+        dest="colormap",
+        help="Matplotlib colormap name for --wf or --velocity plots (default: viridis).",
+    )
+    fermi2d_parser.add_argument(
+        "--clim",
+        nargs=2,
+        type=float,
+        metavar=("CMIN", "CMAX"),
+        default=None,
+        dest="color_limits",
+        help="Colorbar saturation limits (two floats: CMIN CMAX; default: 0 1 for --wf, auto for --velocity).",
+    )
+    fermi2d_parser.add_argument(
+        "--savefig",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="Save the 2D Fermi-surface figure to FILE instead of displaying it.",
+    )
+    fermi2d_parser.add_argument(
+        "--no-degeneracy-division",
+        action="store_true",
+        help="Keep raw H(R) values in read_hr_dat instead of dividing by g(R).",
+    )
+    _add_wout_args(fermi2d_parser, suppress_default=True)
+    add_verbosity_args(fermi2d_parser, suppress_default=True)
 
     return parser
 
@@ -307,6 +438,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 num_ticks=args.num_ticks,
                 fermi_energy=fermi_energy,
                 wf_raw=args.wf,
+                fermi_velocity=bool(args.fermi_velocity),
                 colormap=args.colormap,
                 color_limits=color_limits,
                 savefig=args.savefig,
@@ -316,10 +448,62 @@ def main(argv: Sequence[str] | None = None) -> int:
             run_bands_workflow(config, show=True, block=True, logger=logger)
             return 0
 
+        if args.command == "fermi2D":
+            fixed_axis: FixedAxis
+            fixed_value: float
+            if args.kx is not None:
+                fixed_axis, fixed_value = "kx", float(args.kx)
+            elif args.ky is not None:
+                fixed_axis, fixed_value = "ky", float(args.ky)
+            elif args.kz is not None:
+                fixed_axis, fixed_value = "kz", float(args.kz)
+            else:
+                fixed_axis, fixed_value = "kz", 0.0
+
+            if args.grid is None:
+                grid = DEFAULT_FERMI2D_GRID
+            elif len(args.grid) == 1:
+                grid = (int(args.grid[0]), int(args.grid[0]))
+            elif len(args.grid) == 2:
+                grid = (int(args.grid[0]), int(args.grid[1]))
+            else:
+                raise Fermi2DError("--nk / --grid expects 1 or 2 integers (N or NX NY).")
+
+            color_limits = (
+                (float(args.color_limits[0]), float(args.color_limits[1]))
+                if args.color_limits is not None
+                else None
+            )
+            fermi_energy = _resolve_fermi_cli_arg(
+                args.fermi_energy,
+                strict=strict,
+                verbosity=verbosity,
+                logger=logger,
+            )
+            config_f2d = Fermi2DConfig(
+                wout=wout,
+                hr_path=args.hr,
+                fixed_axis=fixed_axis,
+                fixed_value=fixed_value,
+                gamma_centered=bool(args.gamma),
+                bz=bool(args.bz),
+                grid=grid,
+                fermi_energy=fermi_energy,
+                wf_raw=args.wf,
+                fermi_velocity=bool(args.fermi_velocity),
+                colormap=args.colormap,
+                color_limits=color_limits,
+                savefig=args.savefig,
+                divide_by_degeneracy=not args.no_degeneracy_division,
+                verbosity=verbosity,
+            )
+            run_fermi2d_workflow(config_f2d, show=True, block=True, logger=logger)
+            return 0
+
         # Default (no subcommand): print parsed .wout summary.
         assert wout is not None
         _print_wout_summary(wout)
-    except (QMWannierIOError, BandsError, NotImplementedError, OSError) as exc:
+    except (QMWannierIOError, BandsError, Fermi2DError, NotImplementedError, OSError) as exc:
         logger.error("%s", exc)
         return 1
 

@@ -28,6 +28,17 @@ if TYPE_CHECKING:
         resolve_kpath_with_seekpath,
         run_bands_workflow,
     )
+    from qm_wannier.fermi2d import (
+        DEFAULT_FERMI2D_GRID,
+        Fermi2DCalculator,
+        Fermi2DConfig,
+        Fermi2DError,
+        Fermi2DPlotter,
+        Fermi2DResult,
+        compute_bz_slice_polygon,
+        compute_hr_bands_and_velocity,
+        run_fermi2d_workflow,
+    )
     from qm_wannier.io import (
         BOHR_TO_ANG,
         HARTREE_TO_EV,
@@ -106,7 +117,19 @@ _BANDS_EXPORTS = {
     "run_bands_workflow",
 }
 
-__all__ = sorted(_IO_EXPORTS | _BANDS_EXPORTS)
+_FERMI2D_EXPORTS = {
+    "DEFAULT_FERMI2D_GRID",
+    "Fermi2DCalculator",
+    "Fermi2DConfig",
+    "Fermi2DError",
+    "Fermi2DPlotter",
+    "Fermi2DResult",
+    "compute_bz_slice_polygon",
+    "compute_hr_bands_and_velocity",
+    "run_fermi2d_workflow",
+}
+
+__all__ = sorted(_IO_EXPORTS | _BANDS_EXPORTS | _FERMI2D_EXPORTS)
 
 
 def __getattr__(name: str) -> Any:
@@ -118,6 +141,10 @@ def __getattr__(name: str) -> Any:
         from qm_wannier import bands as _bands
 
         return getattr(_bands, name)
+    if name in _FERMI2D_EXPORTS:
+        from qm_wannier import fermi2d as _fermi2d
+
+        return getattr(_fermi2d, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
