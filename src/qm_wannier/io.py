@@ -2407,6 +2407,7 @@ def render_workflow_script(
     bxsf_path: str | Path | None = None,
     all_bands: bool = False,
     no_plot: bool = False,
+    tr_symm: bool | None = None,
     # shared plotting options
     wf: Sequence[int] | None = None,
     colormap: str = "viridis",
@@ -2633,6 +2634,7 @@ wf_f3d = Fermi3DWorkflow(config, logger=logger)
 wf_f3d.run(
     grid={grid3d_lit},  # 3D k-mesh resolution (nx, ny, nz)
     keep_eigenvectors=False,  # Keep False to save RAM on 3D grids; set True to re-project wf/velocity in plot()
+    tr_symm={tr_symm!r},  # None = auto-detect time-reversal symmetry (2x speedup); True/False to override
 )
 {bxsf_block}
 {plot_call}"""
@@ -2724,6 +2726,7 @@ def write_workflow_script(
     bxsf_path: str | Path | None = None,
     all_bands: bool = False,
     no_plot: bool = False,
+    tr_symm: bool | None = None,
     wf: Sequence[int] | None = None,
     colormap: str = "viridis",
     color_limits: tuple[float, float] | None = None,
@@ -2760,6 +2763,7 @@ def write_workflow_script(
         bxsf_path=bxsf_path,
         all_bands=all_bands,
         no_plot=no_plot,
+        tr_symm=tr_symm,
         wf=wf,
         colormap=colormap,
         color_limits=color_limits,

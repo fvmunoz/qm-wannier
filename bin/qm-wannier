@@ -46,6 +46,7 @@ from qm_wannier.io import (
     configure_logging,
     write_workflow_script,
 )
+from qm_wannier.symmetry import SymmetryError
 
 __all__ = ["build_arg_parser", "load_calculation_inputs", "main"]
 
@@ -203,6 +204,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     bxsf_path=config.bxsf_path,
                     all_bands=config.all_bands,
                     no_plot=config.no_plot,
+                    tr_symm=config.tr_symm,
                     wf=config.wf_indices_1based,
                     fermi_velocity=config.fermi_velocity,
                     colormap=(
@@ -224,6 +226,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         BandsError,
         Fermi2DError,
         Fermi3DError,
+        SymmetryError,
         NotImplementedError,
         OSError,
     ) as exc:

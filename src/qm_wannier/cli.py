@@ -86,6 +86,7 @@ class ParsedCLIArgs:
     bxsf: Path | None = None
     all_bands: bool = False
     no_plot: bool = False
+    tr_symm: bool | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -462,6 +463,25 @@ def _add_fermi3d_subparser(subparsers: argparse._SubParsersAction) -> None:
         dest="no_plot",
         help="Skip Matplotlib 3D plotting (useful when only exporting --bxsf on dense grids).",
     )
+    tr_group = fermi3d_parser.add_mutually_exclusive_group(required=False)
+    tr_group.add_argument(
+        "--tr-symm",
+        "--tr_symm",
+        action="store_true",
+        dest="tr_symm",
+        default=None,
+        help=(
+            "Force time-reversal symmetry k-grid reduction (by default TRS is auto-detected "
+            "from _hr.dat and falls back to --no-tr-symm if absent)."
+        ),
+    )
+    tr_group.add_argument(
+        "--no-tr-symm",
+        "--no_tr_symm",
+        action="store_false",
+        dest="tr_symm",
+        help="Disable time-reversal symmetry reduction and diagonalize the full 3D k-grid.",
+    )
     _add_fermi_and_plot_args(
         fermi3d_parser,
         cmap_help="Matplotlib colormap name for --wf or --velocity 3D plots (default: viridis).",
@@ -629,6 +649,7 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
             bxsf=ns.bxsf,
             all_bands=bool(ns.all_bands),
             no_plot=bool(ns.no_plot),
+            tr_symm=ns.tr_symm,
             divide_by_degeneracy=not ns.no_degeneracy_division,
         )
 
@@ -877,6 +898,7 @@ def build_fermi3d_config(
         bxsf_path=args.bxsf,
         all_bands=args.all_bands,
         no_plot=args.no_plot,
+        tr_symm=args.tr_symm,
         divide_by_degeneracy=args.divide_by_degeneracy,
         verbosity=args.verbosity,
     )

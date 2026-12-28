@@ -53,6 +53,7 @@ from qm_wannier.fermi2d import (
     solve_hr_bands_and_velocity,
 )
 from qm_wannier.io import HRData, SpinMetadata, WoutData, configure_logging, read_hr_dat
+from qm_wannier.symmetry import Symmetry, SymmetryError
 
 if TYPE_CHECKING:
     from matplotlib.figure import Figure
@@ -156,6 +157,7 @@ class Fermi3DConfig:
     bxsf_path: Path | None = None
     all_bands: bool = False
     no_plot: bool = False
+    tr_symm: bool | None = None
     divide_by_degeneracy: bool = True
     verbosity: int = 0
 
@@ -294,6 +296,7 @@ class Fermi3DResult:
     fermi_velocity: np.ndarray | None = None
     bz_polyhedron: BZPolyhedron3D | None = None
     meshes: dict[int, FermiSurfaceMesh] = field(default_factory=dict)
+    symmetry: Symmetry | None = None
 
     @property
     def grid(self) -> tuple[int, int, int]:
@@ -1083,12 +1086,24 @@ class Fermi3DCalculator:
             logger=self.logger,
         )
 
-        # Periodic uniform fractional grid on [0, 1)^3 (no duplicate boundary faces).
-        k1_1d = np.linspace(0.0, 1.0, nx, endpoint=False, dtype=np.float64)
-        k2_1d = np.linspace(0.0, 1.0, ny, endpoint=False, dtype=np.float64)
-        k3_1d = np.linspace(0.0, 1.0, nz, endpoint=False, dtype=np.float64)
-        g1, g2, g3 = np.meshgrid(k1_1d, k2_1d, k3_1d, indexing="ij")
-        k_frac_flat = np.column_stack([g1.ravel(), g2.ravel(), g3.ravel()])
+        # Reduce the periodic 3D grid via Symmetry (auto-detects TRS by default).
+        sym = Symmetry(
+            self.hr,
+            tr_symm=self.config.tr_symm,
+            verbosity=self.config.verbosity,
+            logger=self.logger,
+        )
+        apply_tr, fallback_reason = sym.can_reduce_for(
+            need_weights=(wf_0based is not None),
+            keep_eigenvectors=keep_eigenvectors,
+            spinors=self.hr.spinors,
+            wf_indices_0based=wf_0based,
+        )
+        if fallback_reason is not None:
+            self.logger.warning("%s", fallback_reason)
+
+        k_ibz_frac = sym.reduce_grid(self.config.grid, apply_tr=apply_tr)
+        assert sym.k1_1d is not None and sym.k2_1d is not None and sym.k3_1d is not None
 
         ef, ef_known = resolve_fermi_energy(
             self.config,  # type: ignore[arg-type]
@@ -1103,34 +1118,34 @@ class Fermi3DCalculator:
         if self.config.fermi_velocity:
             assert vel_cell is not None
             try:
-                energies_flat, vel_flat, evecs_flat = solve_hr_bands_and_velocity(
+                energies_ibz, vel_ibz, evecs_ibz = solve_hr_bands_and_velocity(
                     self.hr,
-                    k_frac_flat,
+                    k_ibz_frac,
                     vel_cell,
                     keep_eigenvectors=keep_eigenvectors,
                 )
             except Fermi2DError as exc:
                 raise Fermi3DError(str(exc)) from exc
-            velocity_3d = vel_flat.reshape(nx, ny, nz, self.hr.num_wann)
+            velocity_3d = sym.unpack_scalar(vel_ibz)
         else:
-            energies_flat, weights_flat, evecs_flat = solve_hr_kpoints(
+            energies_ibz, weights_ibz, evecs_ibz = solve_hr_kpoints(
                 self.hr,
-                k_frac_flat,
+                k_ibz_frac,
                 wf_indices_0based=wf_0based,
                 keep_eigenvectors=keep_eigenvectors,
             )
-            if weights_flat is not None:
-                weights_3d = weights_flat.reshape(nx, ny, nz, self.hr.num_wann)
+            if weights_ibz is not None:
+                weights_3d = sym.unpack_scalar(weights_ibz)
 
-        energies_3d = energies_flat.reshape(nx, ny, nz, self.hr.num_wann)
-        if evecs_flat is not None:
-            evecs_3d = evecs_flat.reshape(nx, ny, nz, self.hr.num_wann, self.hr.num_wann)
+        energies_3d = sym.unpack_scalar(energies_ibz)
+        if evecs_ibz is not None:
+            evecs_3d = sym.unpack_eigenvectors(evecs_ibz)
 
         elapsed = time.perf_counter() - t0
         result = Fermi3DResult(
-            k1_1d=k1_1d,
-            k2_1d=k2_1d,
-            k3_1d=k3_1d,
+            k1_1d=sym.k1_1d,
+            k2_1d=sym.k2_1d,
+            k3_1d=sym.k3_1d,
             energies=energies_3d,
             fermi_energy=ef,
             fermi_energy_known=ef_known,
@@ -1138,6 +1153,7 @@ class Fermi3DCalculator:
             weights=weights_3d,
             wf_indices_0based=wf_0based if weights_3d is not None else None,
             fermi_velocity=velocity_3d,
+            symmetry=sym,
         )
 
         crossing = result.crossing_bands(ef)
@@ -1154,12 +1170,14 @@ class Fermi3DCalculator:
             )
 
         self.logger.info(
-            "Computed fermi3D: %dx%dx%d=%d k-points x %d Wannier bands "
+            "Computed fermi3D: %dx%dx%d=%d k-points (%d IBZ, tr_symm=%s) x %d Wannier bands "
             "(crossing_bands=%s, keep_eigenvectors=%s) in %.3f s [E_min=%.4f, E_max=%.4f eV].",
             nx,
             ny,
             nz,
             n_k,
+            sym.n_ibz,
+            sym.active_tr,
             self.hr.num_wann,
             [b + 1 for b in crossing],
             keep_eigenvectors,
@@ -1611,11 +1629,14 @@ class Fermi3DWorkflow:
         *,
         grid: tuple[int, int, int] | None = None,
         keep_eigenvectors: bool = False,
+        tr_symm: bool | None = _UNSET,
     ) -> Fermi3DResult:
         """Diagonalize :math:`H(\\mathbf{k})` across the 3D periodic mesh (populates ``self.result``).
 
         Eigenvectors are not stored by default (``keep_eigenvectors=False``) to
-        avoid excessive memory consumption on 3D grids.
+        avoid excessive memory consumption on 3D grids. By default
+        ``tr_symm=None`` auto-detects time-reversal symmetry from the
+        Hamiltonian and falls back to the full grid if absent.
         """
         if grid is not None:
             if len(grid) != 3:
@@ -1623,6 +1644,8 @@ class Fermi3DWorkflow:
                     f"Invalid 3D grid {grid!r}: expected a 3-tuple (nx, ny, nz)."
                 )
             self.config.grid = (int(grid[0]), int(grid[1]), int(grid[2]))
+        if tr_symm is not _UNSET:
+            self.config.tr_symm = tr_symm
 
         self.config.validate()
 
@@ -1633,7 +1656,10 @@ class Fermi3DWorkflow:
             wout=self.config.wout,
             logger=self.logger,
         )
-        self.result = calculator.run(keep_eigenvectors=keep_eigenvectors)
+        try:
+            self.result = calculator.run(keep_eigenvectors=keep_eigenvectors)
+        except SymmetryError as exc:
+            raise Fermi3DError(str(exc)) from exc
         return self.result
 
     def export_bxsf(

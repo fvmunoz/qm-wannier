@@ -104,6 +104,16 @@ if TYPE_CHECKING:
         verbosity_from_args,
         write_workflow_script,
     )
+    from qm_wannier.symmetry import (
+        DEFAULT_TR_BASIS_TOL,
+        DEFAULT_TR_EIG_TOL,
+        OP_IDENTITY,
+        OP_TIME_REVERSAL,
+        Symmetry,
+        SymmetryError,
+        TRDetectionResult,
+        detect_time_reversal,
+    )
 
 _IO_EXPORTS = {
     "BOHR_TO_ANG",
@@ -209,8 +219,24 @@ _CLI_EXPORTS = {
     "parse_cli_args",
 }
 
+_SYMMETRY_EXPORTS = {
+    "DEFAULT_TR_BASIS_TOL",
+    "DEFAULT_TR_EIG_TOL",
+    "OP_IDENTITY",
+    "OP_TIME_REVERSAL",
+    "Symmetry",
+    "SymmetryError",
+    "TRDetectionResult",
+    "detect_time_reversal",
+}
+
 __all__ = sorted(
-    _IO_EXPORTS | _BANDS_EXPORTS | _FERMI2D_EXPORTS | _FERMI3D_EXPORTS | _CLI_EXPORTS
+    _IO_EXPORTS
+    | _BANDS_EXPORTS
+    | _FERMI2D_EXPORTS
+    | _FERMI3D_EXPORTS
+    | _CLI_EXPORTS
+    | _SYMMETRY_EXPORTS
 )
 
 
@@ -235,6 +261,10 @@ def __getattr__(name: str) -> Any:
         from qm_wannier import cli as _cli
 
         return getattr(_cli, name)
+    if name in _SYMMETRY_EXPORTS:
+        from qm_wannier import symmetry as _sym
+
+        return getattr(_sym, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
