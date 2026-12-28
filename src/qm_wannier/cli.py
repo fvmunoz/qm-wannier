@@ -20,6 +20,11 @@ from qm_wannier.fermi2d import (
     Fermi2DError,
     FixedAxis,
 )
+from qm_wannier.fermi3d import (
+    DEFAULT_FERMI3D_GRID,
+    Fermi3DConfig,
+    Fermi3DError,
+)
 from qm_wannier.io import (
     QMWannierIOError,
     SpinMetadata,
@@ -73,6 +78,14 @@ class ParsedCLIArgs:
     bz: bool = False
     grid: tuple[int, int] = DEFAULT_FERMI2D_GRID
     fermi_velocity: bool = False
+
+    # `fermi3D`-specific options
+    grid3d: tuple[int, int, int] = DEFAULT_FERMI3D_GRID
+    elev: float | None = None
+    azim: float | None = None
+    bxsf: Path | None = None
+    all_bands: bool = False
+    no_plot: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -357,6 +370,107 @@ def _add_fermi2d_subparser(subparsers: argparse._SubParsersAction) -> None:
     _add_shared_args(fermi2d_parser, suppress_default=True)
 
 
+def _add_fermi3d_subparser(subparsers: argparse._SubParsersAction) -> None:
+    """Register the ``fermi3D`` subcommand on ``subparsers``."""
+    fermi3d_parser = subparsers.add_parser(
+        "fermi3D",
+        help="Calculate, export (.bxsf), and plot 3D Fermi surfaces.",
+        description=(
+            "Compute 3D Fermi surfaces via exact diagonalization on a uniform "
+            "3D k-grid, optionally export to XCrySDen .bxsf, and render with Matplotlib 3D."
+        ),
+    )
+    fermi3d_parser.add_argument(
+        "--hr",
+        type=Path,
+        required=True,
+        help="Path to Wannier90 seedname_hr.dat file.",
+    )
+    fermi3d_parser.add_argument(
+        "--nk",
+        "--grid",
+        nargs="+",
+        type=int,
+        default=None,
+        dest="grid3d",
+        metavar="N",
+        help=(
+            f"3D k-mesh resolution: one int N (N x N x N) or three ints NX NY NZ "
+            f"(default: {DEFAULT_FERMI3D_GRID[0]} x {DEFAULT_FERMI3D_GRID[1]} x {DEFAULT_FERMI3D_GRID[2]})."
+        ),
+    )
+    fermi3d_parser.add_argument(
+        "--gamma",
+        action="store_true",
+        help="Center the fractional 3D box around Gamma ([-0.5, 0.5]^3 instead of [0, 1]^3).",
+    )
+    fermi3d_parser.add_argument(
+        "--bz",
+        action="store_true",
+        help="Clip and plot the 3D Fermi surface inside the exact 1st Brillouin zone (in Ang^-1).",
+    )
+    color_mode_group = fermi3d_parser.add_mutually_exclusive_group(required=False)
+    color_mode_group.add_argument(
+        "--wf",
+        nargs="+",
+        type=str,
+        default=None,
+        metavar="IDX",
+        help=(
+            "1-based Wannier function indices for color-weighted 3D Fermi-surface plotting "
+            "(e.g. '--wf 1 2 12', '--wf 1,2,12', or '--wf 1-6'). Mutually exclusive with --velocity."
+        ),
+    )
+    color_mode_group.add_argument(
+        "--velocity",
+        "--fermi-velocity",
+        action="store_true",
+        dest="fermi_velocity",
+        help=(
+            "Color the 3D Fermi surface by |grad_k E| (in eV*Ang, exact for non-orthogonal lattices). "
+            "Mutually exclusive with --wf."
+        ),
+    )
+    fermi3d_parser.add_argument(
+        "--elev",
+        type=float,
+        default=None,
+        help="3D camera elevation angle in degrees for Axes3D.view_init (default: 30.0).",
+    )
+    fermi3d_parser.add_argument(
+        "--azim",
+        type=float,
+        default=None,
+        help="3D camera azimuth angle in degrees for Axes3D.view_init (default: -60.0).",
+    )
+    fermi3d_parser.add_argument(
+        "--bxsf",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="Export the 3D band grid to an XCrySDen / Wannier90 .bxsf file.",
+    )
+    fermi3d_parser.add_argument(
+        "--all-bands",
+        action="store_true",
+        dest="all_bands",
+        help="Write all num_wann bands to --bxsf instead of only bands crossing E_F.",
+    )
+    fermi3d_parser.add_argument(
+        "--no-plot",
+        action="store_true",
+        dest="no_plot",
+        help="Skip Matplotlib 3D plotting (useful when only exporting --bxsf on dense grids).",
+    )
+    _add_fermi_and_plot_args(
+        fermi3d_parser,
+        cmap_help="Matplotlib colormap name for --wf or --velocity 3D plots (default: viridis).",
+        clim_help="Colorbar saturation limits (two floats: CMIN CMAX; default: 0 1 for --wf, auto for --velocity).",
+        savefig_help="Save the 3D Fermi-surface figure to FILE instead of displaying it.",
+    )
+    _add_shared_args(fermi3d_parser, suppress_default=True)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     """Build the top-level ``argparse`` CLI parser for ``qm-wannier``."""
     parser = argparse.ArgumentParser(
@@ -370,11 +484,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     subparsers = parser.add_subparsers(
         dest="command",
-        metavar="{bands,fermi2D}",
+        metavar="{bands,fermi2D,fermi3D}",
         help="Available post-processing commands.",
     )
     _add_bands_subparser(subparsers)
     _add_fermi2d_subparser(subparsers)
+    _add_fermi3d_subparser(subparsers)
     return parser
 
 
@@ -477,6 +592,43 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
             colormap=ns.colormap,
             color_limits=color_limits,
             savefig=ns.savefig,
+            divide_by_degeneracy=not ns.no_degeneracy_division,
+        )
+
+    if command == "fermi3D":
+        if ns.grid3d is None:
+            grid3d = DEFAULT_FERMI3D_GRID
+        elif len(ns.grid3d) == 1:
+            n = int(ns.grid3d[0])
+            grid3d = (n, n, n)
+        elif len(ns.grid3d) == 3:
+            grid3d = (int(ns.grid3d[0]), int(ns.grid3d[1]), int(ns.grid3d[2]))
+        else:
+            parser.error("--nk / --grid expects 1 or 3 integers (N or NX NY NZ).")
+
+        return ParsedCLIArgs(
+            command="fermi3D",
+            wout=wout,
+            strict=strict,
+            verbosity=verbosity,
+            spinors_override=spinors_override,
+            spin_order=spin_order,
+            no_code=no_code,
+            hr=ns.hr,
+            grid3d=grid3d,
+            gamma_centered=bool(ns.gamma),
+            bz=bool(ns.bz),
+            fermi_raw=ns.fermi_energy,
+            wf=ns.wf,
+            fermi_velocity=bool(ns.fermi_velocity),
+            colormap=ns.colormap,
+            color_limits=color_limits,
+            elev=ns.elev,
+            azim=ns.azim,
+            savefig=ns.savefig,
+            bxsf=ns.bxsf,
+            all_bands=bool(ns.all_bands),
+            no_plot=bool(ns.no_plot),
             divide_by_degeneracy=not ns.no_degeneracy_division,
         )
 
@@ -692,6 +844,39 @@ def build_fermi2d_config(
         colormap=args.colormap,
         color_limits=args.color_limits,
         savefig=args.savefig,
+        divide_by_degeneracy=args.divide_by_degeneracy,
+        verbosity=args.verbosity,
+    )
+
+
+def build_fermi3d_config(
+    args: ParsedCLIArgs,
+    *,
+    wout: WoutData | None,
+    spin_meta: SpinMetadata,
+    fermi_energy: float | None,
+) -> Fermi3DConfig:
+    """Construct a validated :class:`Fermi3DConfig` from :class:`ParsedCLIArgs`."""
+    if args.hr is None:
+        raise Fermi3DError("A Wannier90 _hr.dat file (--hr) must be provided for fermi3D.")
+    return Fermi3DConfig(
+        wout=wout,
+        spin_metadata=spin_meta,
+        hr_path=args.hr,
+        grid=args.grid3d,
+        gamma_centered=args.gamma_centered,
+        bz=args.bz,
+        fermi_energy=fermi_energy,
+        wf_raw=args.wf,
+        fermi_velocity=args.fermi_velocity,
+        colormap=args.colormap,
+        color_limits=args.color_limits,
+        elev=args.elev,
+        azim=args.azim,
+        savefig=args.savefig,
+        bxsf_path=args.bxsf,
+        all_bands=args.all_bands,
+        no_plot=args.no_plot,
         divide_by_degeneracy=args.divide_by_degeneracy,
         verbosity=args.verbosity,
     )

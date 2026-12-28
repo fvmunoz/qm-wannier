@@ -34,11 +34,13 @@ from qm_wannier.cli import (
     build_arg_parser,
     build_band_config,
     build_fermi2d_config,
+    build_fermi3d_config,
     load_calculation_inputs,
     parse_cli_args,
     print_wout_summary,
 )
 from qm_wannier.fermi2d import Fermi2DError, Fermi2DWorkflow
+from qm_wannier.fermi3d import DEFAULT_AZIM, DEFAULT_ELEV, Fermi3DError, Fermi3DWorkflow
 from qm_wannier.io import (
     QMWannierIOError,
     configure_logging,
@@ -160,11 +162,71 @@ def main(argv: Sequence[str] | None = None) -> int:
                     logger=logger,
                 )
             wf_f2d.plot(show=True, block=True)
+        elif args.command == "fermi3D":
+            config = build_fermi3d_config(
+                args, wout=wout, spin_meta=spin_meta, fermi_energy=fermi_energy
+            )
+            wf_f3d = Fermi3DWorkflow(config, logger=logger)
+            result = wf_f3d.run(keep_eigenvectors=False)
+            if config.bxsf_path is not None:
+                wf_f3d.export_bxsf(
+                    config.bxsf_path,
+                    only_crossing=not config.all_bands,
+                )
+            if not args.no_code and config.hr_path is not None:
+                f3d_clim = (
+                    config.color_limits
+                    if config.color_limits is not None
+                    else (
+                        DEFAULT_COLOR_LIMITS
+                        if config.wf_indices_1based is not None
+                        else None
+                    )
+                )
+                write_workflow_script(
+                    "fermi3D",
+                    wout=wout_for_script,
+                    hr_path=config.hr_path,
+                    fermi_input=args.fermi_raw,
+                    fermi_energy=result.fermi_energy,
+                    fermi_energy_known=result.fermi_energy_known,
+                    strict=args.strict,
+                    spinors=args.spinors_override,
+                    spin_order=args.spin_order,
+                    divide_by_degeneracy=config.divide_by_degeneracy,
+                    verbosity=args.verbosity,
+                    grid3d=config.grid,
+                    gamma_centered=config.gamma_centered,
+                    bz=config.bz,
+                    elev=config.elev if config.elev is not None else DEFAULT_ELEV,
+                    azim=config.azim if config.azim is not None else DEFAULT_AZIM,
+                    bxsf_path=config.bxsf_path,
+                    all_bands=config.all_bands,
+                    no_plot=config.no_plot,
+                    wf=config.wf_indices_1based,
+                    fermi_velocity=config.fermi_velocity,
+                    colormap=(
+                        config.colormap if config.colormap is not None else DEFAULT_COLORMAP
+                    ),
+                    color_limits=f3d_clim,
+                    savefig=config.savefig,
+                    repo_root=_REPO_ROOT,
+                    logger=logger,
+                )
+            if not config.no_plot:
+                wf_f3d.plot(show=True, block=True)
         else:
             assert wout is not None
             print_wout_summary(wout, spin_meta)
 
-    except (QMWannierIOError, BandsError, Fermi2DError, NotImplementedError, OSError) as exc:
+    except (
+        QMWannierIOError,
+        BandsError,
+        Fermi2DError,
+        Fermi3DError,
+        NotImplementedError,
+        OSError,
+    ) as exc:
         logger.error("%s", exc)
         return 1
 

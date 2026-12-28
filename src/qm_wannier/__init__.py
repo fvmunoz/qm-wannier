@@ -53,6 +53,23 @@ if TYPE_CHECKING:
         run_fermi2d_workflow,
         solve_hr_bands_and_velocity,
     )
+    from qm_wannier.fermi3d import (
+        DEFAULT_AZIM,
+        DEFAULT_ELEV,
+        DEFAULT_FERMI3D_GRID,
+        BZPolyhedron3D,
+        Fermi3DCalculator,
+        Fermi3DConfig,
+        Fermi3DError,
+        Fermi3DPlotter,
+        Fermi3DResult,
+        Fermi3DWorkflow,
+        FermiSurfaceMesh,
+        compute_bz_polyhedron,
+        extract_isosurface_mesh,
+        run_fermi3d_workflow,
+        write_bxsf,
+    )
     from qm_wannier.io import (
         BOHR_TO_ANG,
         HARTREE_TO_EV,
@@ -167,6 +184,24 @@ _FERMI2D_EXPORTS = {
     "solve_hr_bands_and_velocity",
 }
 
+_FERMI3D_EXPORTS = {
+    "DEFAULT_AZIM",
+    "DEFAULT_ELEV",
+    "DEFAULT_FERMI3D_GRID",
+    "BZPolyhedron3D",
+    "Fermi3DCalculator",
+    "Fermi3DConfig",
+    "Fermi3DError",
+    "Fermi3DPlotter",
+    "Fermi3DResult",
+    "Fermi3DWorkflow",
+    "FermiSurfaceMesh",
+    "compute_bz_polyhedron",
+    "extract_isosurface_mesh",
+    "run_fermi3d_workflow",
+    "write_bxsf",
+}
+
 _CLI_EXPORTS = {
     "ParsedCLIArgs",
     "build_arg_parser",
@@ -174,7 +209,9 @@ _CLI_EXPORTS = {
     "parse_cli_args",
 }
 
-__all__ = sorted(_IO_EXPORTS | _BANDS_EXPORTS | _FERMI2D_EXPORTS | _CLI_EXPORTS)
+__all__ = sorted(
+    _IO_EXPORTS | _BANDS_EXPORTS | _FERMI2D_EXPORTS | _FERMI3D_EXPORTS | _CLI_EXPORTS
+)
 
 
 def __getattr__(name: str) -> Any:
@@ -190,6 +227,10 @@ def __getattr__(name: str) -> Any:
         from qm_wannier import fermi2d as _fermi2d
 
         return getattr(_fermi2d, name)
+    if name in _FERMI3D_EXPORTS:
+        from qm_wannier import fermi3d as _fermi3d
+
+        return getattr(_fermi3d, name)
     if name in _CLI_EXPORTS:
         from qm_wannier import cli as _cli
 
