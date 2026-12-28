@@ -22,7 +22,7 @@ import sys
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TextIO
+from typing import Literal, TextIO
 
 import numpy as np
 
@@ -173,6 +173,19 @@ def _parse_float(token: str) -> float:
     return float(token.replace("D", "E").replace("d", "e"))
 
 
+def _parse_bool(token: str) -> bool:
+    """Parse Wannier90/VASP boolean tokens (``T``, ``F``, ``.true.``, ``false``, ...)."""
+    norm = token.strip().strip(".").lower()
+    if norm in ("t", "true"):
+        return True
+    if norm in ("f", "false"):
+        return False
+    raise ValueError(f"Invalid boolean token: {token!r}")
+
+
+SpinOrder = Literal["interleaved", "blocked"]
+
+
 def _length_scale(unit: str) -> float:
     """Return multiplicative factor to convert ``unit`` to Angstroms (Å)."""
     normalized = unit.strip().lower()
@@ -186,6 +199,37 @@ def _length_scale(unit: str) -> float:
 # ---------------------------------------------------------------------------
 # Data containers
 # ---------------------------------------------------------------------------
+
+
+@dataclass
+class SpinMetadata:
+    """Unified spin / spin-orbit metadata resolved across Wannier90 and VASP files.
+
+    In VASP relativistic (SOC) calculations, spinors are represented in a
+    **single spin channel** (``ISPIN = 1``, ``LNONCOLLINEAR = T``, ``LSORBIT = T``)
+    with twice the number of bands and Wannier functions.
+
+    Attributes:
+        spinors: ``True`` if the Wannier basis consists of 2-component spinors.
+        spin_order: Spinor basis ordering when ``spinors=True``:
+            ``"interleaved"`` (``[1↑, 1↓, 2↑, 2↓, ...]``, VASP 6 ``LOCPROJ`` / W90)
+            or ``"blocked"`` (``[1↑..N↑, 1↓..N↓]``); ``None`` when non-spinor.
+        ispin: VASP ``ISPIN`` (``1`` or ``2``) if known.
+        lnoncollinear: VASP ``LNONCOLLINEAR`` if known.
+        lsorbit: VASP ``LSORBIT`` if known.
+        saxis: Normalized Cartesian spin quantization axis, shape ``(3,)``
+            (defaults to ``[0, 0, 1]`` when ``spinors=True`` and unspecified).
+        source: Diagnostic tag showing where ``spinors`` was determined
+            (``"explicit"``, ``"win"``, ``"outcar"``, ``"wout"``, or ``"default"``).
+    """
+
+    spinors: bool = False
+    spin_order: SpinOrder | None = None
+    ispin: int | None = None
+    lnoncollinear: bool | None = None
+    lsorbit: bool | None = None
+    saxis: np.ndarray | None = None
+    source: str = "default"
 
 
 @dataclass
@@ -241,6 +285,9 @@ class WoutData:
     omega_od: float | None = None
     omega_total: float | None = None
     fermi_energy: float | None = None
+    spinors: bool | None = None
+    spin_channel: str | None = None
+    spinor_plot_mode: str | None = None
     converged_disentanglement: bool | None = None
     converged_wannierise: bool | None = None
     warnings: list[str] = field(default_factory=list)
@@ -253,11 +300,19 @@ class WinData:
     Attributes:
         source: Source ``.win`` file path if loaded from disk.
         fermi_energy: Fermi energy in **eV**, or ``None`` if not specified.
+        spinors: Value of the Wannier90 ``spinors`` boolean keyword, or ``None``.
+        num_wann: Number of Wannier functions declared in ``.win``, or ``None``.
+        num_bands: Number of input Bloch bands declared in ``.win``, or ``None``.
+        spin: Collinear ``spin`` channel (``"up"``/``"down"``) if specified.
         warnings: Diagnostic warnings collected during parsing.
     """
 
     source: Path | None = None
     fermi_energy: float | None = None
+    spinors: bool | None = None
+    num_wann: int | None = None
+    num_bands: int | None = None
+    spin: str | None = None
     warnings: list[str] = field(default_factory=list)
 
 
@@ -269,13 +324,30 @@ class VaspData:
         source: Source VASP file path if loaded from disk.
         fermi_energy: Last reported Fermi energy in **eV**, or ``None`` if absent.
         fermi_occurrences: Number of ``E-fermi`` lines encountered.
+        ispin: VASP ``ISPIN`` (``1`` or ``2``), or ``None`` if absent.
+        lnoncollinear: VASP ``LNONCOLLINEAR`` boolean, or ``None`` if absent.
+        lsorbit: VASP ``LSORBIT`` boolean, or ``None`` if absent.
+        saxis: Spin quantization axis ``SAXIS`` in Cartesian coordinates, shape ``(3,)``.
         warnings: Diagnostic warnings collected during parsing.
     """
 
     source: Path | None = None
     fermi_energy: float | None = None
     fermi_occurrences: int = 0
+    ispin: int | None = None
+    lnoncollinear: bool | None = None
+    lsorbit: bool | None = None
+    saxis: np.ndarray | None = None
     warnings: list[str] = field(default_factory=list)
+
+    @property
+    def spinors(self) -> bool | None:
+        """Infer 2-component spinor mode from VASP ``LNONCOLLINEAR`` / ``LSORBIT``."""
+        if self.lnoncollinear is True or self.lsorbit is True:
+            return True
+        if self.lnoncollinear is False:
+            return False
+        return None
 
 
 @dataclass
@@ -310,8 +382,32 @@ class HRData:
     degeneracies: np.ndarray
     hoppings: np.ndarray
     degeneracy_applied: bool = True
+    spinors: bool = False
+    spin_order: SpinOrder | None = None
     source: Path | None = None
     unit: str = "eV"
+
+    @property
+    def num_orbitals(self) -> int:
+        """Return number of spatial Wannier orbitals (``num_wann // 2`` for spinors)."""
+        return self.num_wann // 2 if self.spinors else self.num_wann
+
+    def spin_flip_norm(self) -> float:
+        """Return :math:`\\max_{\\mathbf{R}} \\| H_{\\uparrow\\downarrow}(\\mathbf{R}) \\|_\\infty` in **eV**.
+
+        Returns ``0.0`` for non-spinor Hamiltonians. Uses ``spin_order``
+        (``"interleaved"`` or ``"blocked"``) to slice the off-diagonal spin blocks.
+        """
+        if not self.spinors:
+            return 0.0
+        if self.spin_order == "blocked":
+            half = self.num_wann // 2
+            up_dn = self.hoppings[:, :half, half:]
+            dn_up = self.hoppings[:, half:, :half]
+        else:
+            up_dn = self.hoppings[:, 0::2, 1::2]
+            dn_up = self.hoppings[:, 1::2, 0::2]
+        return float(max(np.max(np.abs(up_dn)), np.max(np.abs(dn_up))))
 
     @property
     def raw_hoppings(self) -> np.ndarray:
@@ -505,7 +601,33 @@ class WoutParser:
             re.IGNORECASE,
         ),
     )
+    _RULE_SPINOR_FLAG = _RegexRule(
+        name="wout_spinors",
+        match_re=re.compile(
+            r"\b(?:Using spinor wavefunctions|Spinors)\s*:", re.IGNORECASE
+        ),
+        parse_re=re.compile(
+            r"\b(?:Using spinor wavefunctions|Spinors)\s*:\s*(?P<value>\.?true\.?|\.?false\.?|[tf])\b",
+            re.IGNORECASE,
+        ),
+    )
+    _RULE_SPINOR_PLOT_MODE = _RegexRule(
+        name="spinor_plot_mode",
+        match_re=re.compile(r"Plotting mode for spinor WFs", re.IGNORECASE),
+        parse_re=re.compile(
+            r"Plotting mode for spinor WFs\s*:\s*(?P<mode>\S+)", re.IGNORECASE
+        ),
+    )
+    _RULE_SPIN_CHANNEL = _RegexRule(
+        name="spin_channel",
+        match_re=re.compile(r"Wavefunction spin channel", re.IGNORECASE),
+        parse_re=re.compile(
+            r"Wavefunction spin channel\s*:\s*(?P<channel>up|down)\b", re.IGNORECASE
+        ),
+    )
 
+    _RE_IGNORING_SPINORS = re.compile(r"Ignoring\s*<\s*spinors\s*>", re.IGNORECASE)
+    _RE_SPINOR_PHASE_LINE = re.compile(r"Include phase for spinor WFs", re.IGNORECASE)
     _RE_TABLE_BORDER = re.compile(r"^\s*[*+][-=+]+[*+]\s*$")
     _RE_INITIAL_STATE = re.compile(r"^\s*Initial State\s*$")
     _RE_FINAL_STATE = re.compile(r"^\s*Final State\s*$")
@@ -946,6 +1068,34 @@ class WoutParser:
                 data.fermi_energy = _parse_float(m_ef.group("value"))
                 continue
 
+            m_sp = self._match_and_parse(
+                self._RULE_SPINOR_FLAG, line, lineno, warnings_list
+            )
+            if m_sp is not None:
+                data.spinors = _parse_bool(m_sp.group("value"))
+                continue
+
+            m_sp_plot = self._match_and_parse(
+                self._RULE_SPINOR_PLOT_MODE, line, lineno, warnings_list
+            )
+            if m_sp_plot is not None:
+                data.spinor_plot_mode = m_sp_plot.group("mode").lower()
+                data.spinors = True
+                continue
+
+            m_sp_ch = self._match_and_parse(
+                self._RULE_SPIN_CHANNEL, line, lineno, warnings_list
+            )
+            if m_sp_ch is not None:
+                data.spin_channel = m_sp_ch.group("channel").lower()
+                continue
+
+            if self._RE_IGNORING_SPINORS.search(line) or self._RE_SPINOR_PHASE_LINE.search(line):
+                if data.spinors is None:
+                    data.spinors = True
+                self.logger.debug("Line %d detected spinor marker: %s", lineno, line.strip())
+                continue
+
             # --- Convergence markers ---
             if self._RE_DIS_CONV.search(line):
                 data.converged_disentanglement = True
@@ -1083,10 +1233,11 @@ class WoutParser:
                 data.omega_total = converted
 
         self.logger.info(
-            "Parsed .wout summary: num_wann=%s, num_bands=%s, atoms=%d, "
+            "Parsed .wout summary: num_wann=%s, num_bands=%s, spinors=%s, atoms=%d, "
             "source_unit=%s -> %s, omega_total=%s Ang^2, warnings=%d",
             data.num_wann,
             data.num_bands,
+            data.spinors,
             len(data.atoms),
             data.source_length_unit,
             data.length_unit,
@@ -1184,6 +1335,9 @@ def _compare_wout_critical(
 
     if ref.num_wann != other.num_wann:
         diffs.append(f"num_wann ({ref.num_wann} vs {other.num_wann})")
+
+    if bool(ref.spinors) != bool(other.spinors):
+        diffs.append(f"spinors ({ref.spinors} vs {other.spinors})")
 
     if ref.mp_grid != other.mp_grid:
         diffs.append(f"mp_grid ({ref.mp_grid} vs {other.mp_grid})")
@@ -1323,9 +1477,9 @@ def _compare_wout_noncritical(
 class WinParser:
     """Defensive Wannier90 ``seedname.win`` parser using two-stage regexes.
 
-    Currently extracts ``fermi_energy`` (in **eV**), stripping Wannier90 ``!``
-    and ``#`` comments and ignoring keys such as ``fermi_energy_min``,
-    ``fermi_energy_max``, and ``fermi_energy_step``.
+    Extracts ``fermi_energy`` (in **eV**), ``spinors``, ``num_wann``,
+    ``num_bands``, and collinear ``spin`` channel, stripping Wannier90 ``!``
+    and ``#`` comments and skipping ``begin ... end`` blocks.
     """
 
     _RULE_FERMI_ENERGY = _RegexRule(
@@ -1336,6 +1490,38 @@ class WinParser:
             re.IGNORECASE,
         ),
     )
+    _RULE_SPINORS = _RegexRule(
+        name="win_spinors",
+        match_re=re.compile(r"\bspinors\b(?!_)", re.IGNORECASE),
+        parse_re=re.compile(
+            r"\bspinors\b(?!_)\s*(?:=|:|\s)\s*(?P<value>\.?true\.?|\.?false\.?|[tf])\b",
+            re.IGNORECASE,
+        ),
+    )
+    _RULE_NUM_WANN = _RegexRule(
+        name="win_num_wann",
+        match_re=re.compile(r"\bnum_wann\b", re.IGNORECASE),
+        parse_re=re.compile(
+            r"\bnum_wann\s*(?:=|:|\s)\s*(?P<value>\d+)\b", re.IGNORECASE
+        ),
+    )
+    _RULE_NUM_BANDS = _RegexRule(
+        name="win_num_bands",
+        match_re=re.compile(r"\bnum_bands\b", re.IGNORECASE),
+        parse_re=re.compile(
+            r"\bnum_bands\s*(?:=|:|\s)\s*(?P<value>\d+)\b", re.IGNORECASE
+        ),
+    )
+    _RULE_SPIN = _RegexRule(
+        name="win_spin",
+        match_re=re.compile(r"\bspin\b(?!_)", re.IGNORECASE),
+        parse_re=re.compile(
+            r"\bspin\b(?!_)\s*(?:=|:|\s)\s*(?P<value>up|down)\b", re.IGNORECASE
+        ),
+    )
+
+    _RE_BLOCK_BEGIN = re.compile(r"^\s*begin\s+(?P<block>\S+)", re.IGNORECASE)
+    _RE_BLOCK_END = re.compile(r"^\s*end\s+(?P<block>\S+)", re.IGNORECASE)
 
     def __init__(
         self,
@@ -1357,6 +1543,44 @@ class WinParser:
                 line = line[:idx]
         return line
 
+    def _match_and_parse(
+        self,
+        rule: _RegexRule,
+        clean: str,
+        raw_line: str,
+        lineno: int,
+        warnings_list: list[str],
+    ) -> re.Match[str] | None:
+        """Apply Stage-1 trigger and Stage-2 strict parse to a comment-stripped ``.win`` line."""
+        if not rule.match_re.search(clean):
+            return None
+
+        self.logger.debug(
+            "Line %d triggered Stage-1 rule '%s': %s",
+            lineno,
+            rule.name,
+            clean.strip(),
+        )
+        match = rule.parse_re.search(clean)
+        if match is None:
+            msg = (
+                f"Line {lineno}: matched Stage-1 trigger '{rule.name}' "
+                f"but failed Stage-2 parse: {raw_line.strip()!r}"
+            )
+            warnings_list.append(msg)
+            self.logger.warning("%s", msg)
+            if self.strict:
+                raise WinParseError(msg)
+            return None
+
+        self.logger.debug(
+            "Line %d parsed Stage-2 rule '%s' -> %s",
+            lineno,
+            rule.name,
+            match.groupdict(),
+        )
+        return match
+
     def parse_file(self, path: str | Path) -> WinData:
         """Parse a Wannier90 ``seedname.win`` file from disk."""
         file_path = Path(path)
@@ -1372,50 +1596,75 @@ class WinParser:
     ) -> WinData:
         """Parse Wannier90 ``.win`` content from any line iterable."""
         data = WinData(source=source)
-        occurrences = 0
+        fermi_occurrences = 0
+        in_block: str | None = None
 
         for lineno, raw_line in enumerate(lines, start=1):
             clean = self._strip_comments(raw_line)
-            if not self._RULE_FERMI_ENERGY.match_re.search(clean):
+            if not clean.strip():
                 continue
 
-            self.logger.debug(
-                "Line %d triggered Stage-1 rule '%s': %s",
-                lineno,
-                self._RULE_FERMI_ENERGY.name,
-                clean.strip(),
-            )
-            match = self._RULE_FERMI_ENERGY.parse_re.search(clean)
-            if match is None:
-                msg = (
-                    f"Line {lineno}: matched Stage-1 trigger '{self._RULE_FERMI_ENERGY.name}' "
-                    f"but failed Stage-2 parse: {raw_line.strip()!r}"
-                )
-                data.warnings.append(msg)
-                self.logger.warning("%s", msg)
-                if self.strict:
-                    raise WinParseError(msg)
+            if in_block is not None:
+                m_end = self._RE_BLOCK_END.match(clean)
+                if m_end is not None and m_end.group("block").lower() == in_block:
+                    in_block = None
                 continue
 
-            data.fermi_energy = _parse_float(match.group("value"))
-            occurrences += 1
-            self.logger.debug(
-                "Line %d parsed fermi_energy=%.6f eV",
-                lineno,
-                data.fermi_energy,
-            )
+            m_beg = self._RE_BLOCK_BEGIN.match(clean)
+            if m_beg is not None:
+                in_block = m_beg.group("block").lower()
+                continue
 
-        if occurrences > 1:
+            m_ef = self._match_and_parse(
+                self._RULE_FERMI_ENERGY, clean, raw_line, lineno, data.warnings
+            )
+            if m_ef is not None:
+                data.fermi_energy = _parse_float(m_ef.group("value"))
+                fermi_occurrences += 1
+                continue
+
+            m_sp = self._match_and_parse(
+                self._RULE_SPINORS, clean, raw_line, lineno, data.warnings
+            )
+            if m_sp is not None:
+                data.spinors = _parse_bool(m_sp.group("value"))
+                continue
+
+            m_nw = self._match_and_parse(
+                self._RULE_NUM_WANN, clean, raw_line, lineno, data.warnings
+            )
+            if m_nw is not None:
+                data.num_wann = int(m_nw.group("value"))
+                continue
+
+            m_nb = self._match_and_parse(
+                self._RULE_NUM_BANDS, clean, raw_line, lineno, data.warnings
+            )
+            if m_nb is not None:
+                data.num_bands = int(m_nb.group("value"))
+                continue
+
+            m_spin = self._match_and_parse(
+                self._RULE_SPIN, clean, raw_line, lineno, data.warnings
+            )
+            if m_spin is not None:
+                data.spin = m_spin.group("value").lower()
+                continue
+
+        if fermi_occurrences > 1:
             msg = (
-                f"Multiple fermi_energy entries ({occurrences}) found in "
+                f"Multiple fermi_energy entries ({fermi_occurrences}) found in "
                 f"{source or '<lines>'}; using last value ({data.fermi_energy} eV)."
             )
             data.warnings.append(msg)
             self.logger.warning("%s", msg)
 
         self.logger.info(
-            "Parsed .win summary: fermi_energy=%s eV, warnings=%d",
+            "Parsed .win summary: fermi_energy=%s eV, spinors=%s, num_wann=%s, num_bands=%s, warnings=%d",
             f"{data.fermi_energy:.6f}" if data.fermi_energy is not None else "None",
+            data.spinors,
+            data.num_wann,
+            data.num_bands,
             len(data.warnings),
         )
         return data
@@ -1428,8 +1677,9 @@ class WinParser:
 class VaspParser:
     """Defensive VASP file parser using two-stage regexes.
 
-    Currently parses VASP ``OUTCAR`` files to extract the last reported
-    ``E-fermi`` value (in **eV**).
+    Parses VASP ``OUTCAR`` files to extract the last reported ``E-fermi``
+    (in **eV**) along with spin/SOC metadata (``ISPIN``, ``LNONCOLLINEAR``,
+    ``LSORBIT``, and ``SAXIS``).
     """
 
     _RULE_E_FERMI = _RegexRule(
@@ -1437,6 +1687,35 @@ class VaspParser:
         match_re=re.compile(r"\bE-fermi\b", re.IGNORECASE),
         parse_re=re.compile(
             rf"\bE-fermi\s*:\s*(?P<value>{_FLOAT_RE})",
+            re.IGNORECASE,
+        ),
+    )
+    _RULE_ISPIN = _RegexRule(
+        name="vasp_ispin",
+        match_re=re.compile(r"\bISPIN\s*=", re.IGNORECASE),
+        parse_re=re.compile(r"\bISPIN\s*=\s*(?P<value>[12])\b", re.IGNORECASE),
+    )
+    _RULE_LNONCOLLINEAR = _RegexRule(
+        name="vasp_lnoncollinear",
+        match_re=re.compile(r"\bLNONCOLLINEAR\s*=", re.IGNORECASE),
+        parse_re=re.compile(
+            r"\bLNONCOLLINEAR\s*=\s*(?P<value>\.?true\.?|\.?false\.?|[tf])\b",
+            re.IGNORECASE,
+        ),
+    )
+    _RULE_LSORBIT = _RegexRule(
+        name="vasp_lsorbit",
+        match_re=re.compile(r"\bLSORBIT\s*=", re.IGNORECASE),
+        parse_re=re.compile(
+            r"\bLSORBIT\s*=\s*(?P<value>\.?true\.?|\.?false\.?|[tf])\b",
+            re.IGNORECASE,
+        ),
+    )
+    _RULE_SAXIS = _RegexRule(
+        name="vasp_saxis",
+        match_re=re.compile(r"\bSAXIS\s*=", re.IGNORECASE),
+        parse_re=re.compile(
+            rf"\bSAXIS\s*=\s*(?P<sx>{_FLOAT_RE})\s+(?P<sy>{_FLOAT_RE})\s+(?P<sz>{_FLOAT_RE})",
             re.IGNORECASE,
         ),
     )
@@ -1451,6 +1730,43 @@ class VaspParser:
         self.verbosity = verbosity
         self.strict = strict
         self.logger = configure_logging(verbosity, logger=logger)
+
+    def _match_and_parse(
+        self,
+        rule: _RegexRule,
+        line: str,
+        lineno: int,
+        warnings_list: list[str],
+    ) -> re.Match[str] | None:
+        """Apply Stage-1 trigger and Stage-2 strict parse to a VASP ``OUTCAR`` line."""
+        if not rule.match_re.search(line):
+            return None
+
+        self.logger.debug(
+            "Line %d triggered Stage-1 rule '%s': %s",
+            lineno,
+            rule.name,
+            line.strip(),
+        )
+        match = rule.parse_re.search(line)
+        if match is None:
+            msg = (
+                f"Line {lineno}: matched Stage-1 trigger '{rule.name}' "
+                f"but failed Stage-2 parse: {line.strip()!r}"
+            )
+            warnings_list.append(msg)
+            self.logger.warning("%s", msg)
+            if self.strict:
+                raise VaspParseError(msg)
+            return None
+
+        self.logger.debug(
+            "Line %d parsed Stage-2 rule '%s' -> %s",
+            lineno,
+            rule.name,
+            match.groupdict(),
+        )
+        return match
 
     def parse_outcar(self, path: str | Path) -> VaspData:
         """Parse a VASP ``OUTCAR`` file from disk."""
@@ -1469,40 +1785,58 @@ class VaspParser:
         data = VaspData(source=source)
 
         for lineno, line in enumerate(lines, start=1):
-            if not self._RULE_E_FERMI.match_re.search(line):
+            m_ef = self._match_and_parse(
+                self._RULE_E_FERMI, line, lineno, data.warnings
+            )
+            if m_ef is not None:
+                data.fermi_energy = _parse_float(m_ef.group("value"))
+                data.fermi_occurrences += 1
                 continue
 
-            self.logger.debug(
-                "Line %d triggered Stage-1 rule '%s': %s",
-                lineno,
-                self._RULE_E_FERMI.name,
-                line.strip(),
+            m_ispin = self._match_and_parse(
+                self._RULE_ISPIN, line, lineno, data.warnings
             )
-            match = self._RULE_E_FERMI.parse_re.search(line)
-            if match is None:
-                msg = (
-                    f"Line {lineno}: matched Stage-1 trigger '{self._RULE_E_FERMI.name}' "
-                    f"but failed Stage-2 parse: {line.strip()!r}"
+            if m_ispin is not None:
+                data.ispin = int(m_ispin.group("value"))
+                continue
+
+            m_nc = self._match_and_parse(
+                self._RULE_LNONCOLLINEAR, line, lineno, data.warnings
+            )
+            if m_nc is not None:
+                data.lnoncollinear = _parse_bool(m_nc.group("value"))
+                continue
+
+            m_soc = self._match_and_parse(
+                self._RULE_LSORBIT, line, lineno, data.warnings
+            )
+            if m_soc is not None:
+                data.lsorbit = _parse_bool(m_soc.group("value"))
+                continue
+
+            m_saxis = self._match_and_parse(
+                self._RULE_SAXIS, line, lineno, data.warnings
+            )
+            if m_saxis is not None:
+                data.saxis = np.array(
+                    [
+                        _parse_float(m_saxis.group("sx")),
+                        _parse_float(m_saxis.group("sy")),
+                        _parse_float(m_saxis.group("sz")),
+                    ],
+                    dtype=np.float64,
                 )
-                data.warnings.append(msg)
-                self.logger.warning("%s", msg)
-                if self.strict:
-                    raise VaspParseError(msg)
                 continue
-
-            data.fermi_energy = _parse_float(match.group("value"))
-            data.fermi_occurrences += 1
-            self.logger.debug(
-                "Line %d parsed E-fermi=%.6f eV (occurrence #%d)",
-                lineno,
-                data.fermi_energy,
-                data.fermi_occurrences,
-            )
 
         self.logger.info(
-            "Parsed VASP OUTCAR summary: fermi_energy=%s eV (occurrences=%d), warnings=%d",
+            "Parsed VASP OUTCAR summary: fermi_energy=%s eV (occurrences=%d), "
+            "ISPIN=%s, LNONCOLLINEAR=%s, LSORBIT=%s, SAXIS=%s, warnings=%d",
             f"{data.fermi_energy:.6f}" if data.fermi_energy is not None else "None",
             data.fermi_occurrences,
+            data.ispin,
+            data.lnoncollinear,
+            data.lsorbit,
+            data.saxis.tolist() if data.saxis is not None else None,
             len(data.warnings),
         )
         return data
@@ -1519,6 +1853,163 @@ class VaspParser:
     def read_fermi_energy(self, path: str | Path) -> float | None:
         """Return the last ``E-fermi`` (in **eV**) parsed from ``path``, or ``None`` if absent."""
         return self.parse_file(path).fermi_energy
+
+
+def find_companion_win(
+    wout_path: Path | None = None,
+    directory: str | Path | None = None,
+) -> Path | None:
+    """Locate a companion Wannier90 ``.win`` file next to ``wout_path`` or in ``directory``.
+
+    Checks ``<wout_path.with_suffix('.win')>`` first; if absent, checks for a
+    unique ``*.win`` file in the target directory. Returns ``None`` if no
+    unambiguous ``.win`` file exists.
+    """
+    if wout_path is not None:
+        candidate = Path(wout_path).with_suffix(".win")
+        if candidate.is_file():
+            return candidate
+        search_dir = Path(wout_path).parent
+    else:
+        search_dir = Path(directory) if directory is not None else Path(".")
+
+    if not search_dir.is_dir():
+        return None
+
+    wins = sorted(p for p in search_dir.glob("*.win") if p.is_file())
+    if len(wins) == 1:
+        return wins[0]
+    return None
+
+
+def infer_spin_order_from_wout(wout: WoutData) -> SpinOrder | None:
+    """Heuristically infer ``"interleaved"`` vs ``"blocked"`` spinor ordering from ``.wout``.
+
+    Compares the median Euclidean distance between paired Wannier centres for:
+        - **interleaved** pairs ``(0, 1), (2, 3), ..., (N-2, N-1)``
+        - **blocked** pairs ``(0, N/2), (1, N/2+1), ..., (N/2-1, N-1)``
+
+    Returns the clearly favoured ordering when its median pair distance is
+    ``< 0.25`` Å and at least 5x smaller than the alternative, otherwise ``None``.
+    """
+    centres = wout.wannier_centres
+    if centres is None or centres.ndim != 2 or centres.shape[0] < 2 or centres.shape[0] % 2 != 0:
+        return None
+
+    half = centres.shape[0] // 2
+    inter_dists = np.linalg.norm(centres[0::2] - centres[1::2], axis=1)
+    block_dists = np.linalg.norm(centres[:half] - centres[half:], axis=1)
+
+    med_inter = float(np.median(inter_dists))
+    med_block = float(np.median(block_dists))
+
+    if med_inter < 0.25 and (med_block > 5.0 * max(med_inter, 1e-6)):
+        return "interleaved"
+    if med_block < 0.25 and (med_inter > 5.0 * max(med_block, 1e-6)):
+        return "blocked"
+    return None
+
+
+def resolve_spin_metadata(
+    *,
+    wout: WoutData | None = None,
+    win: WinData | None = None,
+    vasp: VaspData | None = None,
+    explicit_spinors: bool | None = None,
+    explicit_spin_order: SpinOrder | None = None,
+    verbosity: int = 0,
+    logger: logging.Logger | None = None,
+) -> SpinMetadata:
+    """Resolve unified :class:`SpinMetadata` across ``.win``, ``OUTCAR``, and ``.wout``.
+
+    Precedence for ``spinors``:
+        1. ``explicit_spinors`` (CLI / API override)
+        2. ``win.spinors`` (Wannier90 ``spinors = .true./.false.``)
+        3. ``vasp.spinors`` (VASP ``LNONCOLLINEAR`` / ``LSORBIT``)
+        4. ``wout.spinors`` (Wannier90 ``.wout`` spinor markers)
+        5. Default ``False``
+
+    Logs a ``WARNING`` if two parsed files disagree on ``spinors``, or if the
+    chosen ``spin_order`` disagrees with :func:`infer_spin_order_from_wout`.
+    """
+    log = configure_logging(verbosity, logger=logger)
+
+    # Cross-check parsed file sources for spinor consistency.
+    file_votes: list[tuple[str, bool]] = []
+    if win is not None and win.spinors is not None:
+        file_votes.append(("win", win.spinors))
+    if vasp is not None and vasp.spinors is not None:
+        file_votes.append(("outcar", vasp.spinors))
+    if wout is not None and wout.spinors is not None:
+        file_votes.append(("wout", wout.spinors))
+
+    unique_vals = {val for _, val in file_votes}
+    if len(unique_vals) > 1:
+        summary = ", ".join(f"{src}={val}" for src, val in file_votes)
+        log.warning("Conflicting spinor indicators across input files: %s.", summary)
+
+    # Resolve spinors according to precedence.
+    if explicit_spinors is not None:
+        spinors = bool(explicit_spinors)
+        source = "explicit"
+    elif win is not None and win.spinors is not None:
+        spinors = win.spinors
+        source = "win"
+    elif vasp is not None and vasp.spinors is not None:
+        spinors = vasp.spinors
+        source = "outcar"
+    elif wout is not None and wout.spinors is not None:
+        spinors = wout.spinors
+        source = "wout"
+    else:
+        spinors = False
+        source = "default"
+
+    spin_order: SpinOrder | None = None
+    saxis: np.ndarray | None = None
+    if spinors:
+        spin_order = explicit_spin_order if explicit_spin_order is not None else "interleaved"
+        if spin_order not in ("interleaved", "blocked"):
+            raise QMWannierIOError(
+                f"Invalid spin_order {spin_order!r}; expected 'interleaved' or 'blocked'."
+            )
+        if wout is not None:
+            inferred = infer_spin_order_from_wout(wout)
+            if inferred is not None and inferred != spin_order:
+                log.warning(
+                    "Selected spin_order=%r disagrees with .wout Wannier centres/spreads "
+                    "(which strongly suggest %r).",
+                    spin_order,
+                    inferred,
+                )
+
+        if vasp is not None and vasp.saxis is not None:
+            norm = float(np.linalg.norm(vasp.saxis))
+            saxis = vasp.saxis / norm if norm > 0 else np.array([0.0, 0.0, 1.0])
+        else:
+            saxis = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+    meta = SpinMetadata(
+        spinors=spinors,
+        spin_order=spin_order,
+        ispin=vasp.ispin if vasp is not None else None,
+        lnoncollinear=vasp.lnoncollinear if vasp is not None else None,
+        lsorbit=vasp.lsorbit if vasp is not None else None,
+        saxis=saxis,
+        source=source,
+    )
+    log.info(
+        "Resolved spin metadata: spinors=%s (source=%s), spin_order=%s, "
+        "ISPIN=%s, LNONCOLLINEAR=%s, LSORBIT=%s, SAXIS=%s",
+        meta.spinors,
+        meta.source,
+        meta.spin_order,
+        meta.ispin,
+        meta.lnoncollinear,
+        meta.lsorbit,
+        np.round(meta.saxis, 4).tolist() if meta.saxis is not None else None,
+    )
+    return meta
 
 
 def read_fermi_from_file(
@@ -1565,6 +2056,8 @@ def read_hr_dat(
     path: str | Path,
     *,
     divide_by_degeneracy: bool = True,
+    spinors: bool = False,
+    spin_order: SpinOrder | None = None,
     verbosity: int = 0,
     check_hermiticity: bool = True,
     hermiticity_tol: float = 1e-6,
@@ -1639,6 +2132,19 @@ def read_hr_dat(
             raise HRDatParseError(
                 f"{file_path}: num_wann ({num_wann}) and nrpts ({nrpts}) must be positive."
             )
+
+        resolved_spin_order: SpinOrder | None = None
+        if spinors:
+            if num_wann % 2 != 0:
+                raise HRDatParseError(
+                    f"{file_path}: spinor Hamiltonian requires even num_wann, got {num_wann}."
+                )
+            resolved_spin_order = spin_order if spin_order is not None else "interleaved"
+            if resolved_spin_order not in ("interleaved", "blocked"):
+                raise HRDatParseError(
+                    f"{file_path}: invalid spin_order {resolved_spin_order!r}; "
+                    "expected 'interleaved' or 'blocked'."
+                )
 
         log.debug("Header=%r, num_wann=%d, nrpts=%d", header, num_wann, nrpts)
 
@@ -1764,6 +2270,8 @@ def read_hr_dat(
         degeneracies=degeneracies,
         hoppings=hoppings,
         degeneracy_applied=divide_by_degeneracy,
+        spinors=spinors,
+        spin_order=resolved_spin_order,
         source=file_path,
         unit="eV",
     )
@@ -1780,9 +2288,13 @@ def read_hr_dat(
             )
 
     log.info(
-        "Loaded _hr.dat summary: num_wann=%d, nrpts=%d, degeneracy_applied=%s, r_zero_index=%s",
+        "Loaded _hr.dat summary: num_wann=%d (orbitals=%d), nrpts=%d, "
+        "spinors=%s, spin_order=%s, degeneracy_applied=%s, r_zero_index=%s",
         hr.num_wann,
+        hr.num_orbitals,
         hr.nrpts,
+        hr.spinors,
+        hr.spin_order,
         hr.degeneracy_applied,
         hr.r_zero_index,
     )

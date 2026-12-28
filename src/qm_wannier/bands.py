@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any, NoReturn
 import numpy as np
 import seekpath
 
-from qm_wannier.io import HRData, WoutData, configure_logging, read_hr_dat
+from qm_wannier.io import HRData, SpinMetadata, WoutData, configure_logging, read_hr_dat
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
@@ -673,6 +673,7 @@ class BandPlotConfig:
     """
 
     wout: WoutData | None = None
+    spin_metadata: SpinMetadata | None = None
     hr_path: Path | None = None
     band_dat_path: Path | None = None
     kpath_raw: str | None = None
@@ -1118,9 +1119,13 @@ def run_bands_workflow(
         )
 
     assert config.hr_path is not None
+    spinors = config.spin_metadata.spinors if config.spin_metadata is not None else False
+    spin_order = config.spin_metadata.spin_order if config.spin_metadata is not None else None
     hr = read_hr_dat(
         config.hr_path,
         divide_by_degeneracy=config.divide_by_degeneracy,
+        spinors=spinors,
+        spin_order=spin_order,
         verbosity=config.verbosity,
         logger=log,
     )

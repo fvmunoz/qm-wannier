@@ -26,11 +26,18 @@ from qm_wannier.fermi2d import (
 )
 from qm_wannier.io import (
     QMWannierIOError,
+    SpinMetadata,
+    SpinOrder,
+    VaspData,
+    VaspParser,
+    WinData,
+    WinParser,
     WoutData,
     WoutParser,
     add_verbosity_args,
     configure_logging,
-    read_fermi_from_file,
+    find_companion_win,
+    resolve_spin_metadata,
     verbosity_from_args,
 )
 
@@ -59,6 +66,32 @@ def _add_wout_args(
         strict_kwargs["default"] = argparse.SUPPRESS
     parser.add_argument("--wout", **wout_kwargs)  # type: ignore[arg-type]
     parser.add_argument("--strict", **strict_kwargs)  # type: ignore[arg-type]
+
+    spin_group = parser.add_mutually_exclusive_group()
+    spinors_kwargs: dict[str, object] = {
+        "action": "store_true",
+        "dest": "spinors_override",
+        "help": "Force spinor (SOC) mode instead of auto-detecting from .win / OUTCAR / .wout.",
+    }
+    no_spinors_kwargs: dict[str, object] = {
+        "action": "store_false",
+        "dest": "spinors_override",
+        "help": "Force non-spinor mode instead of auto-detecting.",
+    }
+    order_kwargs: dict[str, object] = {
+        "choices": ("interleaved", "blocked"),
+        "default": argparse.SUPPRESS if suppress_default else None,
+        "dest": "spin_order",
+        "help": "Spinor basis ordering when spinors are active (default: interleaved).",
+    }
+    if suppress_default:
+        spinors_kwargs["default"] = argparse.SUPPRESS
+        no_spinors_kwargs["default"] = argparse.SUPPRESS
+    else:
+        spinors_kwargs["default"] = None
+    spin_group.add_argument("--spinors", **spinors_kwargs)  # type: ignore[arg-type]
+    spin_group.add_argument("--no-spinors", **no_spinors_kwargs)  # type: ignore[arg-type]
+    parser.add_argument("--spin-order", **order_kwargs)  # type: ignore[arg-type]
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -348,35 +381,79 @@ def _resolve_fermi_cli_arg(
     strict: bool,
     verbosity: int,
     logger,
-) -> float | None:
-    """Resolve ``-f`` / ``--fermi`` as either a float (eV) or a ``.win`` / VASP ``OUT*`` file."""
+) -> tuple[float | None, WinData | None, VaspData | None]:
+    """Resolve ``-f`` / ``--fermi`` as either a float (eV) or a ``.win`` / VASP ``OUT*`` file.
+
+    Returns ``(fermi_energy, win_data, vasp_data)`` so spinor metadata parsed
+    from the Fermi-level file is reused without re-reading disk.
+    """
     if raw is None:
-        return None
+        return None, None, None
     try:
-        return float(raw)
+        return float(raw), None, None
     except ValueError:
         pass
 
-    ef = read_fermi_from_file(
-        raw,
-        verbosity=verbosity,
-        strict=strict,
-        logger=logger,
-    )
+    file_path = Path(raw)
+    win_data: WinData | None = None
+    vasp_data: VaspData | None = None
+
+    if file_path.suffix.lower() == ".win":
+        win_data = WinParser(
+            verbosity=verbosity,
+            strict=strict,
+            logger=logger,
+        ).parse_file(file_path)
+        ef = win_data.fermi_energy
+    elif "OUT" in file_path.name:
+        vasp_data = VaspParser(
+            verbosity=verbosity,
+            strict=strict,
+            logger=logger,
+        ).parse_file(file_path)
+        ef = vasp_data.fermi_energy
+    else:
+        raise QMWannierIOError(
+            f"Cannot determine Fermi-level file type for {file_path!r}: "
+            "expected a Wannier90 '.win' file or a VASP file containing 'OUT' (e.g., OUTCAR)."
+        )
+
     if ef is None:
         logger.warning(
             "No Fermi energy found in %r; falling back to .wout or 0.0 eV.",
             raw,
         )
-    return ef
+    return ef, win_data, vasp_data
 
 
-def _print_wout_summary(wout: WoutData) -> None:
-    """Print a concise summary of a parsed Wannier90 ``.wout`` file."""
+def _load_companion_win(
+    wout: WoutData | None,
+    *,
+    strict: bool,
+    verbosity: int,
+    logger,
+) -> WinData | None:
+    """Parse a companion ``.win`` file next to ``wout`` if one exists."""
+    win_path = find_companion_win(wout.source if wout is not None else None)
+    if win_path is None:
+        return None
+    return WinParser(
+        verbosity=verbosity,
+        strict=strict,
+        logger=logger,
+    ).parse_file(win_path)
+
+
+def _print_wout_summary(wout: WoutData, spin_meta: SpinMetadata) -> None:
+    """Print a concise summary of a parsed Wannier90 ``.wout`` file and spin metadata."""
     print(f"[wout] {wout.source}")
     print(
         f"  num_wann={wout.num_wann}, num_bands={wout.num_bands}, "
         f"mp_grid={wout.mp_grid}, num_kpts={wout.num_kpts}"
+    )
+    print(
+        f"  spinors={spin_meta.spinors} (source={spin_meta.source}, "
+        f"spin_order={spin_meta.spin_order})"
     )
     print(
         f"  units={wout.source_length_unit} -> {wout.length_unit}, "
@@ -400,6 +477,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     logger = configure_logging(verbosity)
     strict = bool(getattr(args, "strict", False))
     wout_arg = getattr(args, "wout", None)
+    spinors_override: bool | None = getattr(args, "spinors_override", None)
+    spin_order_override: SpinOrder | None = getattr(args, "spin_order", None)
 
     try:
         # Parse .wout upfront in main() if provided or discoverable in './'.
@@ -423,14 +502,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.color_limits is not None
                 else None
             )
-            fermi_energy = _resolve_fermi_cli_arg(
+            fermi_energy, win_data, vasp_data = _resolve_fermi_cli_arg(
                 args.fermi_energy,
                 strict=strict,
                 verbosity=verbosity,
                 logger=logger,
             )
+            if win_data is None:
+                win_data = _load_companion_win(
+                    wout, strict=strict, verbosity=verbosity, logger=logger
+                )
+            spin_meta = resolve_spin_metadata(
+                wout=wout,
+                win=win_data,
+                vasp=vasp_data,
+                explicit_spinors=spinors_override,
+                explicit_spin_order=spin_order_override,
+                verbosity=verbosity,
+                logger=logger,
+            )
             config = BandPlotConfig(
                 wout=wout,
+                spin_metadata=spin_meta,
                 hr_path=args.hr,
                 band_dat_path=args.band_dat,
                 kpath_raw=kpath_raw,
@@ -438,7 +531,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 num_ticks=args.num_ticks,
                 fermi_energy=fermi_energy,
                 wf_raw=args.wf,
-                fermi_velocity=bool(args.fermi_velocity),
                 colormap=args.colormap,
                 color_limits=color_limits,
                 savefig=args.savefig,
@@ -474,14 +566,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.color_limits is not None
                 else None
             )
-            fermi_energy = _resolve_fermi_cli_arg(
+            fermi_energy, win_data, vasp_data = _resolve_fermi_cli_arg(
                 args.fermi_energy,
                 strict=strict,
                 verbosity=verbosity,
                 logger=logger,
             )
+            if win_data is None:
+                win_data = _load_companion_win(
+                    wout, strict=strict, verbosity=verbosity, logger=logger
+                )
+            spin_meta = resolve_spin_metadata(
+                wout=wout,
+                win=win_data,
+                vasp=vasp_data,
+                explicit_spinors=spinors_override,
+                explicit_spin_order=spin_order_override,
+                verbosity=verbosity,
+                logger=logger,
+            )
             config_f2d = Fermi2DConfig(
                 wout=wout,
+                spin_metadata=spin_meta,
                 hr_path=args.hr,
                 fixed_axis=fixed_axis,
                 fixed_value=fixed_value,
@@ -500,9 +606,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             run_fermi2d_workflow(config_f2d, show=True, block=True, logger=logger)
             return 0
 
-        # Default (no subcommand): print parsed .wout summary.
+        # Default (no subcommand): print parsed .wout summary + resolved spin metadata.
         assert wout is not None
-        _print_wout_summary(wout)
+        win_data = _load_companion_win(
+            wout, strict=strict, verbosity=verbosity, logger=logger
+        )
+        spin_meta = resolve_spin_metadata(
+            wout=wout,
+            win=win_data,
+            explicit_spinors=spinors_override,
+            explicit_spin_order=spin_order_override,
+            verbosity=verbosity,
+            logger=logger,
+        )
+        _print_wout_summary(wout, spin_meta)
     except (QMWannierIOError, BandsError, Fermi2DError, NotImplementedError, OSError) as exc:
         logger.error("%s", exc)
         return 1

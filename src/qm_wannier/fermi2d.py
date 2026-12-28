@@ -41,7 +41,7 @@ from qm_wannier.bands import (
     compute_hr_bands_and_weights,
     parse_wf_indices,
 )
-from qm_wannier.io import HRData, WoutData, configure_logging, read_hr_dat
+from qm_wannier.io import HRData, SpinMetadata, WoutData, configure_logging, read_hr_dat
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
@@ -69,6 +69,7 @@ class Fermi2DConfig:
     """Validated configuration for the ``fermi2D`` calculation and plotting workflow."""
 
     wout: WoutData | None = None
+    spin_metadata: SpinMetadata | None = None
     hr_path: Path | None = None
     fixed_axis: FixedAxis = "kz"
     fixed_value: float = 0.0
@@ -1126,9 +1127,13 @@ def run_fermi2d_workflow(
     log = configure_logging(config.verbosity, logger=logger)
 
     assert config.hr_path is not None
+    spinors = config.spin_metadata.spinors if config.spin_metadata is not None else False
+    spin_order = config.spin_metadata.spin_order if config.spin_metadata is not None else None
     hr = read_hr_dat(
         config.hr_path,
         divide_by_degeneracy=config.divide_by_degeneracy,
+        spinors=spinors,
+        spin_order=spin_order,
         verbosity=config.verbosity,
         logger=log,
     )

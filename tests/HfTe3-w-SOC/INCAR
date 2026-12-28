@@ -1,0 +1,57 @@
+ALGO = Fast
+EDIFF = 1e-7
+ENCUT = 300.0
+ISMEAR = 1
+SIGMA = 0.05
+LASPH = True
+LORBIT = 11
+LREAL = F
+
+LWAVE = T
+LCHARG = T
+ICHARG = 1
+NCORES = 12
+
+
+NELM = 100
+NBANDS = 108
+
+## Hf Te
+LDAU         = .TRUE.
+LDAUTYPE     =  2
+LDAUL        =  2 2
+LDAUU        =  0.0 0.0
+LDAUJ        =  0.0 0.0
+LMAXMIX      = 4
+
+ISIF = 3
+EDIFFG = -0.01
+ISYM = 1
+IBRION = 2
+NSW = 100
+
+GGA       = BO
+PARAM1    = 0.1833333333
+PARAM2    = 0.22
+AGGAC     = 0.0
+LUSE_VDW  = .TRUE.
+LASPH     = .TRUE.
+
+LSORBIT = T
+MAGMOM = 24*0
+SAXIS = 0 0 1
+
+LWANNIER90_RUN = .TRUE.
+LOCPROJ = " 1 2 : s d : Pr
+        3 4 5 6 : p : Pr"
+
+
+WANNIER90_WIN = "
+dis_win_min = -2
+dis_win_max = 15
+dis_froz_min = -1
+dis_froz_max = 8
+dis_num_iter = 1000
+dis_conv_tol = 1.0E-8
+num_iter = 1000
+"
