@@ -10,16 +10,20 @@ if TYPE_CHECKING:
         DEFAULT_COLORMAP,
         DEFAULT_ENERGY_LIMITS,
         DEFAULT_NUM_TICKS,
+        MEMORY_WARN_THRESHOLD_BYTES,
         BandPlotConfig,
         BandsError,
         BandStructureCalculator,
         BandStructurePlotter,
         BandStructureResult,
+        BandsWorkflow,
         HighSymmetryPoint,
         ResolvedKPath,
         build_kpath_mesh,
         compute_hr_bands_and_weights,
+        compute_weights_from_eigenvectors,
         diagonalize_hr_kpoints,
+        log_result_memory_estimate,
         normalize_kpoint_label,
         parse_kpath_spec,
         parse_wf_indices,
@@ -27,6 +31,13 @@ if TYPE_CHECKING:
         resolve_fermi_energy,
         resolve_kpath_with_seekpath,
         run_bands_workflow,
+        solve_hr_kpoints,
+    )
+    from qm_wannier.cli import (
+        ParsedCLIArgs,
+        build_arg_parser,
+        load_calculation_inputs,
+        parse_cli_args,
     )
     from qm_wannier.fermi2d import (
         DEFAULT_FERMI2D_GRID,
@@ -35,9 +46,12 @@ if TYPE_CHECKING:
         Fermi2DError,
         Fermi2DPlotter,
         Fermi2DResult,
+        Fermi2DWorkflow,
         compute_bz_slice_polygon,
         compute_hr_bands_and_velocity,
+        compute_velocity_from_eigenvectors,
         run_fermi2d_workflow,
+        solve_hr_bands_and_velocity,
     )
     from qm_wannier.io import (
         BOHR_TO_ANG,
@@ -66,9 +80,12 @@ if TYPE_CHECKING:
         read_fermi_from_file,
         read_hr_dat,
         read_wout,
+        render_workflow_script,
         resolve_log_level,
+        resolve_script_output_path,
         resolve_spin_metadata,
         verbosity_from_args,
+        write_workflow_script,
     )
 
 _IO_EXPORTS = {
@@ -98,9 +115,12 @@ _IO_EXPORTS = {
     "read_fermi_from_file",
     "read_hr_dat",
     "read_wout",
+    "render_workflow_script",
     "resolve_log_level",
+    "resolve_script_output_path",
     "resolve_spin_metadata",
     "verbosity_from_args",
+    "write_workflow_script",
 }
 
 _BANDS_EXPORTS = {
@@ -108,16 +128,20 @@ _BANDS_EXPORTS = {
     "DEFAULT_COLORMAP",
     "DEFAULT_ENERGY_LIMITS",
     "DEFAULT_NUM_TICKS",
+    "MEMORY_WARN_THRESHOLD_BYTES",
     "BandPlotConfig",
     "BandsError",
     "BandStructureCalculator",
     "BandStructurePlotter",
     "BandStructureResult",
+    "BandsWorkflow",
     "HighSymmetryPoint",
     "ResolvedKPath",
     "build_kpath_mesh",
     "compute_hr_bands_and_weights",
+    "compute_weights_from_eigenvectors",
     "diagonalize_hr_kpoints",
+    "log_result_memory_estimate",
     "normalize_kpoint_label",
     "parse_kpath_spec",
     "parse_wf_indices",
@@ -125,6 +149,7 @@ _BANDS_EXPORTS = {
     "resolve_fermi_energy",
     "resolve_kpath_with_seekpath",
     "run_bands_workflow",
+    "solve_hr_kpoints",
 }
 
 _FERMI2D_EXPORTS = {
@@ -134,12 +159,22 @@ _FERMI2D_EXPORTS = {
     "Fermi2DError",
     "Fermi2DPlotter",
     "Fermi2DResult",
+    "Fermi2DWorkflow",
     "compute_bz_slice_polygon",
     "compute_hr_bands_and_velocity",
+    "compute_velocity_from_eigenvectors",
     "run_fermi2d_workflow",
+    "solve_hr_bands_and_velocity",
 }
 
-__all__ = sorted(_IO_EXPORTS | _BANDS_EXPORTS | _FERMI2D_EXPORTS)
+_CLI_EXPORTS = {
+    "ParsedCLIArgs",
+    "build_arg_parser",
+    "load_calculation_inputs",
+    "parse_cli_args",
+}
+
+__all__ = sorted(_IO_EXPORTS | _BANDS_EXPORTS | _FERMI2D_EXPORTS | _CLI_EXPORTS)
 
 
 def __getattr__(name: str) -> Any:
@@ -155,6 +190,10 @@ def __getattr__(name: str) -> Any:
         from qm_wannier import fermi2d as _fermi2d
 
         return getattr(_fermi2d, name)
+    if name in _CLI_EXPORTS:
+        from qm_wannier import cli as _cli
+
+        return getattr(_cli, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

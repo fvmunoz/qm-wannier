@@ -1,23 +1,23 @@
 """2D Fermi-surface cross-section calculation and plotting for ``qm-wannier``.
 
-Computes constant-energy Fermi contours :math:`E_n(\\mathbf{k}) = E_F` on a
-2D reciprocal-space slice specified by fixing one fractional coordinate
-(``--kx``, ``--ky``, or ``--kz``, defaulting to ``kz = 0``):
+Provides :class:`Fermi2DWorkflow` with a clean three-stage lifecycle designed
+for both CLI and Python library usage without repeating diagonalizations:
 
-- **Rectangular mode** (default, ``bz=False``): uniform grid in fractional
-  reciprocal coordinates over ``[0, 1] x [0, 1]`` (``gamma_centered=False``) or
-  ``[-0.5, 0.5] x [-0.5, 0.5]`` (``gamma_centered=True``).
-- **Brillouin-zone mode** (``bz=True``): exact 2D cross-section of the 3D first
-  Brillouin zone (Wigner-Seitz cell of the reciprocal lattice) in orthonormal
-  in-plane Cartesian coordinates (**Å^-1**), with contours clipped cleanly to
-  the exact BZ polygon boundary (e.g., a regular hexagon for a hexagonal lattice).
-
-Supports both plain Fermi contours (:meth:`Fermi2DPlotter.simplePlot`) and
-Wannier-projected color-weighted contours (:meth:`Fermi2DPlotter.weightedPlot`)
-in complete analogy with :mod:`qm_wannier.bands`.
+1. ``wf = Fermi2DWorkflow(config)`` — validates configuration and loads
+   ``seedname_hr.dat`` once.
+2. ``result = wf.run(fixed_axis=..., fixed_value=..., bz=..., grid=..., keep_eigenvectors=False)`` —
+   builds the 2D planar k-mesh (rectangular fractional or exact 1st Brillouin
+   zone slice), logs estimated RAM usage (``INFO``, elevated to ``WARNING``
+   above 10 GiB), and computes raw unshifted eigenvalues (plus eigenvectors
+   when ``keep_eigenvectors=True``).
+3. ``fig, ax = wf.plot(wf=..., fermi_velocity=..., fermi_energy=..., cmap=..., clim=...)`` —
+   reuses ``result`` without mutating raw ``energies``, ``k_frac_grid``,
+   ``eigenvectors``, or ``fermi_energy``, computing and caching derived
+   quantities (``result.weights``, ``result.fermi_velocity``) as needed.
 
 Units:
     - Energies (``energies``, ``fermi_energy``): **eV**
+    - Energy gradient magnitude :math:`|\\nabla_{\\mathbf{k}} E|`: **eV·Å**
     - Non-BZ coordinates: fractional reciprocal-lattice coordinates
     - BZ coordinates: Cartesian **Å^-1** (Wannier90 :math:`2\\pi` convention)
     - Wannier projection weights: dimensionless in :math:`[0, 1]`
@@ -30,7 +30,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
@@ -38,8 +38,10 @@ from qm_wannier.bands import (
     DEFAULT_COLOR_LIMITS,
     DEFAULT_COLORMAP,
     BandsError,
-    compute_hr_bands_and_weights,
+    compute_weights_from_eigenvectors,
+    log_result_memory_estimate,
     parse_wf_indices,
+    solve_hr_kpoints,
 )
 from qm_wannier.io import HRData, SpinMetadata, WoutData, configure_logging, read_hr_dat
 
@@ -58,6 +60,8 @@ _FREE_AXES: dict[FixedAxis, tuple[tuple[int, str], tuple[int, str]]] = {
     "ky": ((0, "k_x"), (2, "k_z")),
     "kz": ((0, "k_x"), (1, "k_y")),
 }
+
+_UNSET: Any = object()
 
 
 class Fermi2DError(Exception):
@@ -138,6 +142,12 @@ class Fermi2DConfig:
 class Fermi2DResult:
     """Calculated 2D Fermi-surface data on a planar reciprocal-space mesh.
 
+    Primary calculation attributes (``x_grid``, ``y_grid``, ``k_frac_grid``,
+    ``energies``, ``eigenvectors``, ``fermi_energy``) remain unshifted and are
+    not mutated by plotting calls; derived projection caches (``weights``,
+    ``wf_indices_0based``, ``fermi_velocity``) may be populated or updated in
+    :meth:`Fermi2DWorkflow.plot`.
+
     Attributes:
         x_1d: 1D x-axis coordinates, shape ``(nx,)``.
         y_1d: 1D y-axis coordinates, shape ``(ny,)``.
@@ -145,8 +155,8 @@ class Fermi2DResult:
         y_grid: 2D y-coordinates (``indexing="xy"``), shape ``(ny, nx)``.
         k_frac_grid: Fractional reciprocal coordinates at every grid point,
             shape ``(ny, nx, 3)``.
-        energies: Raw band eigenvalues in **eV**, shape ``(ny, nx, num_wann)``.
-        fermi_energy: Fermi energy in **eV** (``0.0`` when unavailable).
+        energies: Raw unshifted band eigenvalues in **eV**, shape ``(ny, nx, num_wann)``.
+        fermi_energy: Default Fermi energy in **eV** (``0.0`` when unavailable).
         fermi_energy_known: Whether ``fermi_energy`` was resolved explicitly or
             from ``.wout`` (``False`` when defaulted to ``0.0`` eV).
         fixed_axis: Fixed fractional reciprocal axis (``"kx"``, ``"ky"``, or ``"kz"``).
@@ -157,8 +167,12 @@ class Fermi2DResult:
         gamma_centered: Whether the plot is centered at :math:`\\Gamma`.
         bz_polygon: Ordered CCW vertices of the 2D BZ polygon in **Å^-1**,
             shape ``(M, 2)``, or ``None`` when ``bz=False``.
-        weights: Optional Wannier-projected weights, shape ``(ny, nx, num_wann)``.
+        eigenvectors: Optional complex eigenstates ``eigenvectors[iy, ix, i, n]``,
+            shape ``(ny, nx, num_wann, num_wann)``, dtype ``complex128``.
+        weights: Optional derived Wannier-projected weights, shape ``(ny, nx, num_wann)``.
         wf_indices_0based: Optional 0-based Wannier indices used for ``weights``.
+        fermi_velocity: Optional cached :math:`|\\nabla_{\\mathbf{k}} E|` in **eV·Å**,
+            shape ``(ny, nx, num_wann)``.
     """
 
     x_1d: np.ndarray
@@ -176,14 +190,20 @@ class Fermi2DResult:
     bz: bool
     gamma_centered: bool
     bz_polygon: np.ndarray | None = None
+    eigenvectors: np.ndarray | None = None
     weights: np.ndarray | None = None
     wf_indices_0based: tuple[int, ...] | None = None
     fermi_velocity: np.ndarray | None = None
 
     @property
     def energies_relative(self) -> np.ndarray:
-        """Return :math:`E_n(\\mathbf{k}) - E_F` in **eV**, shape ``(ny, nx, num_wann)``."""
+        """Return derived :math:`E_n(\\mathbf{k}) - E_F` in **eV**, shape ``(ny, nx, num_wann)``."""
         return self.energies - self.fermi_energy
+
+    def shifted_energies(self, fermi_energy: float | None = None) -> np.ndarray:
+        """Return a derived shifted energy array without mutating ``energies`` or ``fermi_energy``."""
+        ef = self.fermi_energy if fermi_energy is None else float(fermi_energy)
+        return self.energies - ef
 
 
 # ---------------------------------------------------------------------------
@@ -227,7 +247,6 @@ def _clip_polygon_halfplane(
                 out.append((x1 + t * (x2 - x1), y1 + t * (y2 - y1)))
             out.append((x2, y2))
 
-    # Deduplicate consecutive near-identical vertices created at corner intersections.
     cleaned: list[tuple[float, float]] = []
     for pt in out:
         if not cleaned or (abs(pt[0] - cleaned[-1][0]) > 1e-9 or abs(pt[1] - cleaned[-1][1]) > 1e-9):
@@ -247,41 +266,12 @@ def compute_bz_slice_polygon(
     fixed_value: float = 0.0,
     n_shell: int = 2,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Compute the exact 2D polygon of the 1st Brillouin zone sliced at a fixed fractional plane.
-
-    The 1st Brillouin zone is the Wigner-Seitz cell of the reciprocal lattice
-    :math:`\\mathbf{B} = 2\\pi (\\mathbf{A}^{-1})^T`:
-
-    .. math::
-
-        \\mathbf{k} \\cdot \\mathbf{G} \\le \\tfrac{1}{2} \\|\\mathbf{G}\\|^2
-        \\quad \\forall\\, \\mathbf{G} \\in \\Lambda^* \\setminus \\{\\mathbf{0}\\}
-
-    For a fixed fractional coordinate ``fixed_value`` along ``fixed_axis``, the
-    2D slice plane is parameterized by an orthonormal basis ``(e1, e2)`` in
-    :math:`\\mathrm{span}(\\mathbf{b}_{i_1}, \\mathbf{b}_{i_2})` anchored at
-    :math:`\\mathbf{k}_{0,\\perp}` (the point in the plane closest to :math:`\\Gamma`).
-
-    Args:
-        lattice_vectors: Direct lattice vectors as rows in **Å**, shape ``(3, 3)``.
-        fixed_axis: Fractional reciprocal axis held fixed (``"kx"``, ``"ky"``, ``"kz"``).
-        fixed_value: Fractional coordinate value along ``fixed_axis``.
-        n_shell: Integer range ``[-n_shell, n_shell]`` of reciprocal lattice
-            vectors :math:`\\mathbf{G}` used to construct Bragg planes.
-
-    Returns:
-        Tuple ``(polygon_2d, origin_cart, e1, e2)`` where ``polygon_2d`` has
-        shape ``(M, 2)`` (CCW vertices in **Å^-1**), ``origin_cart`` has shape
-        ``(3,)`` (**Å^-1**), and ``e1, e2`` are orthonormal 3D unit vectors.
-
-    Raises:
-        Fermi2DError: If the requested slice does not intersect the 1st Brillouin zone.
-    """
+    """Compute the exact 2D polygon of the 1st Brillouin zone sliced at a fixed fractional plane."""
     cell = np.asarray(lattice_vectors, dtype=np.float64)
     if cell.shape != (3, 3):
         raise Fermi2DError(f"lattice_vectors must have shape (3, 3), got {cell.shape}.")
 
-    recip = 2.0 * np.pi * np.linalg.inv(cell).T  # rows b_1, b_2, b_3 in Ang^-1
+    recip = 2.0 * np.pi * np.linalg.inv(cell).T
 
     fixed_idx = _AXIS_INDEX[fixed_axis]
     (i1, _), (i2, _) = _FREE_AXES[fixed_axis]
@@ -289,29 +279,24 @@ def compute_bz_slice_polygon(
     b2 = recip[i2]
     b_fixed = recip[fixed_idx]
 
-    # Orthonormal basis (e1, e2) spanning the 2D slice plane.
     e1 = b1 / np.linalg.norm(b1)
     b2_perp = b2 - np.dot(b2, e1) * e1
     e2 = b2_perp / np.linalg.norm(b2_perp)
 
-    # Anchor plane at projection of Gamma onto the plane (preserves fixed fractional coord).
     k0 = fixed_value * b_fixed
     origin_cart = k0 - np.dot(k0, e1) * e1 - np.dot(k0, e2) * e2
 
-    # Generate reciprocal lattice vectors G != 0.
     grid_1d = np.arange(-n_shell, n_shell + 1, dtype=np.int64)
     n1, n2, n3 = np.meshgrid(grid_1d, grid_1d, grid_1d, indexing="ij")
     n_ijk = np.column_stack([n1.ravel(), n2.ravel(), n3.ravel()])
     nonzero = np.any(n_ijk != 0, axis=1)
-    g_vecs = n_ijk[nonzero] @ recip  # (N_G, 3)
+    g_vecs = n_ijk[nonzero] @ recip
 
-    # Sort shortest G first for numerical stability when clipping.
     g_sq = np.einsum("ij,ij->i", g_vecs, g_vecs)
     order = np.argsort(g_sq)
     g_vecs = g_vecs[order]
     g_sq = g_sq[order]
 
-    # Start from a generous CCW square bounding the BZ.
     radius = 4.0 * float(np.max(np.linalg.norm(recip, axis=1)))
     poly: list[tuple[float, float]] = [
         (-radius, -radius),
@@ -380,46 +365,116 @@ def _bilinear_interp_2d(
     )
 
 
-def compute_hr_bands_and_velocity(
+def _extract_lattice_vectors(wout: WoutData | None) -> np.ndarray:
+    """Extract direct lattice vectors (Å) from ``wout``, raising ``Fermi2DError`` if missing."""
+    if wout is None or (wout.lattice_vectors is None and wout.reciprocal_vectors is None):
+        raise Fermi2DError(
+            "Real-space lattice vectors from .wout are required to compute "
+            "|grad_k E| (--velocity); provide --wout or run inside a directory "
+            "containing a .wout file."
+        )
+    if wout.lattice_vectors is not None:
+        return np.asarray(wout.lattice_vectors, dtype=np.float64)
+    assert wout.reciprocal_vectors is not None
+    return 2.0 * np.pi * np.linalg.inv(wout.reciprocal_vectors).T
+
+
+def compute_velocity_from_eigenvectors(
+    hr: HRData,
+    k_frac: np.ndarray,
+    eigenvectors: np.ndarray,
+    lattice_vectors: np.ndarray,
+    *,
+    chunk_size: int | None = None,
+) -> np.ndarray:
+    """Compute :math:`|\\nabla_{\\mathbf{k}} E|` (eV·Å) from stored eigenvectors without re-diagonalizing.
+
+    Accepts either flat ``k_frac`` ``(N_k, 3)`` + ``eigenvectors`` ``(N_k, N_W, N_W)``
+    or 2D grid ``k_frac`` ``(ny, nx, 3)`` + ``eigenvectors`` ``(ny, nx, N_W, N_W)``,
+    returning ``grad_mag`` with matching leading k-dimensions ``(..., N_W)``.
+    """
+    k_arr = np.asarray(k_frac, dtype=np.float64)
+    lead_shape = k_arr.shape[:-1]
+    if k_arr.ndim < 2 or k_arr.shape[-1] != 3:
+        raise Fermi2DError(f"k_frac must have trailing shape (..., 3), got {k_arr.shape}.")
+
+    cell = np.asarray(lattice_vectors, dtype=np.float64)
+    if cell.shape != (3, 3):
+        raise Fermi2DError(f"lattice_vectors must have shape (3, 3), got {cell.shape}.")
+
+    nw = hr.num_wann
+    expected_evec_shape = (*lead_shape, nw, nw)
+    if eigenvectors.shape != expected_evec_shape:
+        raise Fermi2DError(
+            f"eigenvectors shape {eigenvectors.shape} does not match expected {expected_evec_shape}."
+        )
+
+    k_flat = k_arr.reshape(-1, 3)
+    evecs_flat = eigenvectors.reshape(-1, nw, nw)
+    n_k = k_flat.shape[0]
+    if n_k == 0:
+        return np.empty((*lead_shape, nw), dtype=np.float64)
+
+    h_r_flat = np.ascontiguousarray(
+        hr.weighted_hoppings.reshape(hr.nrpts, nw * nw),
+        dtype=np.complex128,
+    )
+    r_vecs_t = np.ascontiguousarray(hr.r_vectors.T, dtype=np.float64)
+    r_cart = hr.r_vectors.astype(np.float64) @ cell
+    dh_r_flat = [
+        np.ascontiguousarray(
+            ((1j * r_cart[:, alpha])[:, np.newaxis] * h_r_flat),
+            dtype=np.complex128,
+        )
+        for alpha in range(3)
+    ]
+
+    target_bytes = 64 * 1024 * 1024
+    if chunk_size is None:
+        bytes_per_k = max(1, (nw * nw + hr.nrpts) * 48)
+        chunk_size = max(1, min(n_k, target_bytes // bytes_per_k))
+    elif chunk_size <= 0:
+        raise Fermi2DError(f"chunk_size must be positive, got {chunk_size}.")
+
+    grad_mag = np.empty((n_k, nw), dtype=np.float64)
+    two_pi = 2.0 * np.pi
+
+    for start in range(0, n_k, chunk_size):
+        stop = min(start + chunk_size, n_k)
+        k_chunk = k_flat[start:stop]
+        evecs_c = evecs_flat[start:stop]
+        kc = stop - start
+
+        angles = two_pi * (k_chunk @ r_vecs_t)
+        phases = np.empty(angles.shape, dtype=np.complex128)
+        np.cos(angles, out=phases.real)
+        np.sin(angles, out=phases.imag)
+
+        grad_sq = np.zeros((kc, nw), dtype=np.float64)
+        for alpha in range(3):
+            dh_k = (phases @ dh_r_flat[alpha]).reshape(kc, nw, nw)
+            dh_k = 0.5 * (dh_k + dh_k.conj().swapaxes(-1, -2))
+            tmp = dh_k @ evecs_c
+            v_alpha = np.sum(
+                evecs_c.real * tmp.real + evecs_c.imag * tmp.imag,
+                axis=1,
+            )
+            grad_sq += v_alpha * v_alpha
+
+        grad_mag[start:stop] = np.sqrt(grad_sq)
+
+    return grad_mag.reshape(*lead_shape, nw)
+
+
+def solve_hr_bands_and_velocity(
     hr: HRData,
     k_frac: np.ndarray,
     lattice_vectors: np.ndarray,
     *,
+    keep_eigenvectors: bool = False,
     chunk_size: int | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Compute tight-binding eigenvalues (eV) and exact :math:`|\\nabla_{\\mathbf{k}} E|` (eV·Å).
-
-    Uses the analytic Hellmann-Feynman theorem directly in 3D Cartesian
-    reciprocal space so non-orthogonal cells (monoclinic, hexagonal, triclinic)
-    are handled **exactly** without finite-difference discretization error:
-
-    .. math::
-
-        \\frac{\\partial H_{mn}(\\mathbf{k})}{\\partial k_\\alpha}
-        = \\sum_{\\mathbf{R}} i\\, R_{\\text{cart},\\alpha}\\,
-          \\frac{H_{mn}(\\mathbf{R})}{g(\\mathbf{R})}\\, e^{i 2\\pi \\mathbf{k}\\cdot\\mathbf{R}},
-        \\qquad
-        \\mathbf{R}_{\\text{cart}} = \\mathbf{R}_{\\text{frac}} \\mathbf{A}
-
-    .. math::
-
-        \\frac{\\partial E_n(\\mathbf{k})}{\\partial k_\\alpha}
-        = \\langle u_{n\\mathbf{k}} | \\partial_{k_\\alpha} H(\\mathbf{k}) | u_{n\\mathbf{k}} \\rangle,
-        \\qquad
-        |\\nabla_{\\mathbf{k}} E_n(\\mathbf{k})|
-        = \\sqrt{ \\sum_{\\alpha \\in \\{x,y,z\\}} \\left(\\frac{\\partial E_n}{\\partial k_\\alpha}\\right)^2 }
-
-    Args:
-        hr: Real-space Hamiltonian loaded via :func:`qm_wannier.io.read_hr_dat`.
-        k_frac: Fractional k-points, shape ``(N_k, 3)``.
-        lattice_vectors: Direct lattice vectors as rows in **Å**, shape ``(3, 3)``.
-        chunk_size: Optional number of k-points per BLAS/LAPACK batch.
-
-    Returns:
-        Tuple ``(eigenvalues, grad_mag)``, both of shape ``(N_k, hr.num_wann)``,
-        with ``eigenvalues`` in **eV** and ``grad_mag`` (:math:`|\\nabla_{\\mathbf{k}} E|`)
-        in **eV·Å**.
-    """
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Compute eigenvalues (eV), exact :math:`|\\nabla_{\\mathbf{k}} E|` (eV·Å), and optional eigenvectors."""
     k_arr = np.asarray(k_frac, dtype=np.float64)
     if k_arr.ndim != 2 or k_arr.shape[1] != 3:
         raise Fermi2DError(f"k_frac must have shape (N_k, 3), got {k_arr.shape}.")
@@ -432,14 +487,15 @@ def compute_hr_bands_and_velocity(
     nw = hr.num_wann
     if n_k == 0:
         empty = np.empty((0, nw), dtype=np.float64)
-        return empty, empty.copy()
+        empty_v = np.empty((0, nw, nw), dtype=np.complex128) if keep_eigenvectors else None
+        return empty, empty.copy(), empty_v
 
-    h_r = hr.weighted_hoppings  # (nrpts, nw, nw) in eV
-    h_r_flat = np.ascontiguousarray(h_r.reshape(hr.nrpts, nw * nw), dtype=np.complex128)
-    r_vecs_t = np.ascontiguousarray(hr.r_vectors.T, dtype=np.float64)  # (3, nrpts)
-
-    # Cartesian lattice translations R_cart = R_frac @ A (in Angstrom), exact for any cell.
-    r_cart = hr.r_vectors.astype(np.float64) @ cell  # (nrpts, 3)
+    h_r_flat = np.ascontiguousarray(
+        hr.weighted_hoppings.reshape(hr.nrpts, nw * nw),
+        dtype=np.complex128,
+    )
+    r_vecs_t = np.ascontiguousarray(hr.r_vectors.T, dtype=np.float64)
+    r_cart = hr.r_vectors.astype(np.float64) @ cell
     dh_r_flat = [
         np.ascontiguousarray(
             ((1j * r_cart[:, alpha])[:, np.newaxis] * h_r_flat),
@@ -457,6 +513,9 @@ def compute_hr_bands_and_velocity(
 
     eigenvalues = np.empty((n_k, nw), dtype=np.float64)
     grad_mag = np.empty((n_k, nw), dtype=np.float64)
+    eigenvectors = (
+        np.empty((n_k, nw, nw), dtype=np.complex128) if keep_eigenvectors else None
+    )
     two_pi = 2.0 * np.pi
 
     for start in range(0, n_k, chunk_size):
@@ -464,7 +523,7 @@ def compute_hr_bands_and_velocity(
         k_chunk = k_arr[start:stop]
         kc = stop - start
 
-        angles = two_pi * (k_chunk @ r_vecs_t)  # (K_c, nrpts)
+        angles = two_pi * (k_chunk @ r_vecs_t)
         phases = np.empty(angles.shape, dtype=np.complex128)
         np.cos(angles, out=phases.real)
         np.sin(angles, out=phases.imag)
@@ -473,13 +532,14 @@ def compute_hr_bands_and_velocity(
         h_k = 0.5 * (h_k + h_k.conj().swapaxes(-1, -2))
         evals_c, evecs_c = np.linalg.eigh(h_k)
         eigenvalues[start:stop] = evals_c
+        if eigenvectors is not None:
+            eigenvectors[start:stop] = evecs_c
 
-        # Accumulate sum_alpha (<u_n | dH/dk_alpha | u_n>)^2 via batched BLAS matmul.
         grad_sq = np.zeros((kc, nw), dtype=np.float64)
         for alpha in range(3):
             dh_k = (phases @ dh_r_flat[alpha]).reshape(kc, nw, nw)
             dh_k = 0.5 * (dh_k + dh_k.conj().swapaxes(-1, -2))
-            tmp = dh_k @ evecs_c  # (K_c, nw, nw)
+            tmp = dh_k @ evecs_c
             v_alpha = np.sum(
                 evecs_c.real * tmp.real + evecs_c.imag * tmp.imag,
                 axis=1,
@@ -488,6 +548,24 @@ def compute_hr_bands_and_velocity(
 
         grad_mag[start:stop] = np.sqrt(grad_sq)
 
+    return eigenvalues, grad_mag, eigenvectors
+
+
+def compute_hr_bands_and_velocity(
+    hr: HRData,
+    k_frac: np.ndarray,
+    lattice_vectors: np.ndarray,
+    *,
+    chunk_size: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute tight-binding eigenvalues (eV) and exact :math:`|\\nabla_{\\mathbf{k}} E|` (eV·Å)."""
+    eigenvalues, grad_mag, _ = solve_hr_bands_and_velocity(
+        hr,
+        k_frac,
+        lattice_vectors,
+        keep_eigenvectors=False,
+        chunk_size=chunk_size,
+    )
     return eigenvalues, grad_mag
 
 
@@ -519,7 +597,7 @@ def _resolve_fermi2d_energy(
 
 
 # ---------------------------------------------------------------------------
-# Calculator & Plotter
+# Calculator, Plotter, and Stateful Workflow
 # ---------------------------------------------------------------------------
 
 
@@ -539,8 +617,8 @@ class Fermi2DCalculator:
         self.config = config
         self.logger = configure_logging(config.verbosity, logger=logger)
 
-    def run(self) -> Fermi2DResult:
-        """Build the 2D planar k-mesh and compute eigenvalues (and optional weights)."""
+    def run(self, *, keep_eigenvectors: bool = False) -> Fermi2DResult:
+        """Build the 2D planar k-mesh and compute eigenvalues (and optional eigenvectors/weights/velocity)."""
         wf_1based = self.config.wf_indices_1based
         wf_0based = self.config.wf_indices_0based
         if wf_1based is not None:
@@ -584,7 +662,6 @@ class Fermi2DCalculator:
                 fixed_value,
             )
 
-            # Pad bounding box slightly so iso-contours reach cleanly across BZ edges before clipping.
             xmin, ymin = bz_polygon.min(axis=0)
             xmax, ymax = bz_polygon.max(axis=0)
             pad_x = (xmax - xmin) / max(1, nx - 2)
@@ -617,38 +694,43 @@ class Fermi2DCalculator:
             y_label = rf"${name2}$ (frac.)"
             gamma_centered = self.config.gamma_centered
 
+        log_result_memory_estimate(
+            "fermi2D",
+            n_k=nx * ny,
+            num_wann=self.hr.num_wann,
+            keep_eigenvectors=keep_eigenvectors,
+            has_weights=(wf_0based is not None),
+            has_velocity=self.config.fermi_velocity,
+            logger=self.logger,
+        )
+
         k_flat = k_frac_grid.reshape(-1, 3)
         weights_flat: np.ndarray | None = None
         velocity_flat: np.ndarray | None = None
+        evecs_flat: np.ndarray | None = None
 
         if self.config.fermi_velocity:
-            if self.wout is None or (
-                self.wout.lattice_vectors is None and self.wout.reciprocal_vectors is None
-            ):
-                raise Fermi2DError(
-                    "Real-space lattice vectors from .wout are required to compute "
-                    "|grad_k E| (--velocity); provide --wout or run inside a directory "
-                    "containing a .wout file."
-                )
-            if self.wout.lattice_vectors is not None:
-                vel_cell = np.asarray(self.wout.lattice_vectors, dtype=np.float64)
-            else:
-                assert self.wout.reciprocal_vectors is not None
-                vel_cell = 2.0 * np.pi * np.linalg.inv(self.wout.reciprocal_vectors).T
-
-            energies_flat, velocity_flat = compute_hr_bands_and_velocity(
+            vel_cell = _extract_lattice_vectors(self.wout)
+            energies_flat, velocity_flat, evecs_flat = solve_hr_bands_and_velocity(
                 self.hr,
                 k_flat,
                 vel_cell,
+                keep_eigenvectors=keep_eigenvectors,
             )
         else:
-            energies_flat, weights_flat = compute_hr_bands_and_weights(
+            energies_flat, weights_flat, evecs_flat = solve_hr_kpoints(
                 self.hr,
                 k_flat,
                 wf_indices_0based=wf_0based,
+                keep_eigenvectors=keep_eigenvectors,
             )
 
         energies = energies_flat.reshape(ny, nx, self.hr.num_wann)
+        eigenvectors = (
+            evecs_flat.reshape(ny, nx, self.hr.num_wann, self.hr.num_wann)
+            if evecs_flat is not None
+            else None
+        )
         weights = (
             weights_flat.reshape(ny, nx, self.hr.num_wann)
             if weights_flat is not None
@@ -666,7 +748,6 @@ class Fermi2DCalculator:
             logger=self.logger,
         )
 
-        # Count bands crossing E_F for informative logging.
         e_rel = energies - fermi_energy
         crossing = [
             b
@@ -675,8 +756,9 @@ class Fermi2DCalculator:
         ]
         elapsed = time.perf_counter() - t0
         self.logger.info(
-            "Computed fermi2D (%dx%d=%d k-points, %s=%.4f, bz=%s, gamma=%s, weighted=%s, velocity=%s) "
-            "in %.3f s: %d/%d bands cross E_F=%.4f eV.",
+            "Computed fermi2D (%dx%d=%d k-points, %s=%.4f, bz=%s, gamma=%s, "
+            "weighted=%s, velocity=%s, keep_eigenvectors=%s) in %.3f s: "
+            "%d/%d bands cross E_F=%.4f eV.",
             nx,
             ny,
             nx * ny,
@@ -686,6 +768,7 @@ class Fermi2DCalculator:
             gamma_centered,
             weights is not None,
             fermi_velocity is not None,
+            keep_eigenvectors,
             elapsed,
             len(crossing),
             self.hr.num_wann,
@@ -718,6 +801,7 @@ class Fermi2DCalculator:
             bz=self.config.bz,
             gamma_centered=gamma_centered,
             bz_polygon=bz_polygon,
+            eigenvectors=eigenvectors,
             weights=weights,
             wf_indices_0based=wf_0based,
             fermi_velocity=fermi_velocity,
@@ -725,7 +809,12 @@ class Fermi2DCalculator:
 
 
 class Fermi2DPlotter:
-    """Matplotlib 2D Fermi-surface plotter supporting ``simplePlot`` and ``weightedPlot``."""
+    """Matplotlib 2D Fermi-surface plotter supporting ``simplePlot``, ``weightedPlot``, and ``velocityPlot``.
+
+    Never mutates ``result.energies``, ``result.k_frac_grid``,
+    ``result.eigenvectors``, or ``result.fermi_energy``; energy shifts are
+    computed as derived arrays.
+    """
 
     def __init__(
         self,
@@ -739,6 +828,10 @@ class Fermi2DPlotter:
         self.config = config
         self.wout = wout if wout is not None else config.wout
         self.logger = configure_logging(config.verbosity, logger=logger)
+
+    def _effective_fermi(self, fermi_energy: float | None) -> float:
+        """Resolve plot-time Fermi energy without mutating ``self.result``."""
+        return self.result.fermi_energy if fermi_energy is None else float(fermi_energy)
 
     def _log_lattice_orthogonality(self, *, ortho_tol: float = 1e-4) -> None:
         """Log real and reciprocal lattices and check orthogonality of the constant vector.
@@ -842,7 +935,7 @@ class Fermi2DPlotter:
                 ang2,
             )
 
-    def _setup_axes(self, ax: Axes):
+    def _setup_axes(self, ax: Axes, *, fermi_energy: float):
         """Configure labels, limits, aspect ratio, and optional BZ polygon patch."""
         from matplotlib.patches import Polygon
 
@@ -882,7 +975,7 @@ class Fermi2DPlotter:
         axis_tex = res.fixed_axis[0] + "_" + res.fixed_axis[1]
         mode_tag = "1st BZ" if res.bz else (r"$\Gamma$-centered" if res.gamma_centered else "[0,1]x[0,1]")
         ax.set_title(
-            rf"2D Fermi Surface (${axis_tex} = {res.fixed_value:g}$, $E_F = {res.fermi_energy:.4f}$ eV, {mode_tag})"
+            rf"2D Fermi Surface (${axis_tex} = {res.fixed_value:g}$, $E_F = {fermi_energy:.4f}$ eV, {mode_tag})"
         )
         return bz_patch
 
@@ -890,14 +983,15 @@ class Fermi2DPlotter:
         self,
         fig: Figure,
         *,
+        savefig: Path | None,
         show: bool,
         block: bool,
     ) -> None:
-        """Save figure to ``config.savefig`` if given, otherwise display via ``fig.show()``."""
+        """Save figure to ``savefig`` if given, otherwise display via ``fig.show()``."""
         import matplotlib.pyplot as plt
 
-        if self.config.savefig is not None:
-            out_path = Path(self.config.savefig)
+        if savefig is not None:
+            out_path = Path(savefig)
             if out_path.parent and not out_path.parent.exists():
                 out_path.parent.mkdir(parents=True, exist_ok=True)
             fig.savefig(out_path, dpi=300, bbox_inches="tight")
@@ -913,6 +1007,8 @@ class Fermi2DPlotter:
     def simplePlot(
         self,
         *,
+        fermi_energy: float | None = None,
+        savefig: Path | None = None,
         show: bool = True,
         block: bool = False,
     ) -> tuple[Figure, Axes]:
@@ -922,11 +1018,13 @@ class Fermi2DPlotter:
         from matplotlib.collections import LineCollection
 
         res = self.result
-        e_rel = res.energies_relative
+        ef = self._effective_fermi(fermi_energy)
+        out_path = savefig if savefig is not None else self.config.savefig
+        e_rel = res.shifted_energies(ef)
         num_bands = e_rel.shape[2]
 
         fig, ax = plt.subplots(figsize=(6.2, 6.0))
-        bz_patch = self._setup_axes(ax)
+        bz_patch = self._setup_axes(ax, fermi_energy=ef)
 
         all_lines: list[np.ndarray] = []
         for b in range(num_bands):
@@ -946,12 +1044,13 @@ class Fermi2DPlotter:
 
         fig.tight_layout()
         self.logger.info(
-            "Prepared fermi2D simplePlot (%d contour polylines, bz=%s, gamma=%s).",
+            "Prepared fermi2D simplePlot (%d contour polylines, bz=%s, gamma=%s, E_F=%.4f eV).",
             len(all_lines),
             res.bz,
             res.gamma_centered,
+            ef,
         )
-        self._finalize_figure(fig, show=show, block=block)
+        self._finalize_figure(fig, savefig=out_path, show=show, block=block)
         return fig, ax
 
     def _render_colored_contours(
@@ -961,6 +1060,10 @@ class Fermi2DPlotter:
         colorbar_label: str,
         default_clim: tuple[float, float] | None,
         plot_name: str,
+        fermi_energy: float | None,
+        colormap: str | None,
+        color_limits: tuple[float, float] | None,
+        savefig: Path | None,
         show: bool,
         block: bool,
     ) -> tuple[Figure, Axes]:
@@ -973,9 +1076,9 @@ class Fermi2DPlotter:
 
         res = self.result
         cmap_name = (
-            self.config.colormap
-            if self.config.colormap is not None
-            else DEFAULT_COLORMAP
+            colormap
+            if colormap is not None
+            else (self.config.colormap if self.config.colormap is not None else DEFAULT_COLORMAP)
         )
         if cmap_name not in mpl.colormaps:
             raise Fermi2DError(
@@ -983,7 +1086,9 @@ class Fermi2DPlotter:
                 "Use a valid matplotlib colormap name (e.g. 'viridis', 'plasma', 'inferno', 'coolwarm', 'jet')."
             )
 
-        e_rel = res.energies_relative
+        ef = self._effective_fermi(fermi_energy)
+        out_path = savefig if savefig is not None else self.config.savefig
+        e_rel = res.shifted_energies(ef)
         num_bands = e_rel.shape[2]
 
         seg_list: list[np.ndarray] = []
@@ -998,14 +1103,15 @@ class Fermi2DPlotter:
             for polyline in gen.lines(0.0):
                 if polyline.shape[0] < 2:
                     continue
-                segs = np.stack([polyline[:-1], polyline[1:]], axis=1)  # (P-1, 2, 2)
+                segs = np.stack([polyline[:-1], polyline[1:]], axis=1)
                 mid = 0.5 * (polyline[:-1] + polyline[1:])
                 s_mid = _bilinear_interp_2d(res.x_1d, res.y_1d, s_grid, mid[:, 0], mid[:, 1])
                 seg_list.append(segs)
                 val_list.append(s_mid)
 
-        if self.config.color_limits is not None:
-            cmin, cmax = self.config.color_limits
+        clim = color_limits if color_limits is not None else self.config.color_limits
+        if clim is not None:
+            cmin, cmax = clim
         elif default_clim is not None:
             cmin, cmax = default_clim
         elif val_list:
@@ -1016,7 +1122,7 @@ class Fermi2DPlotter:
             cmin, cmax = (0.0, 1.0)
 
         fig, ax = plt.subplots(figsize=(6.8, 6.0))
-        bz_patch = self._setup_axes(ax)
+        bz_patch = self._setup_axes(ax, fermi_energy=ef)
         norm = Normalize(vmin=cmin, vmax=cmax, clip=True)
         cmap = mpl.colormaps[cmap_name]
 
@@ -1046,23 +1152,29 @@ class Fermi2DPlotter:
 
         fig.tight_layout()
         self.logger.info(
-            "Prepared fermi2D %s (%d contour segments, bz=%s, gamma=%s, "
+            "Prepared fermi2D %s (%d contour segments, bz=%s, gamma=%s, E_F=%.4f eV, "
             "cmap=%s, clim=(%.3f, %.3f), max_val=%.4f).",
             plot_name,
             sum(s.shape[0] for s in seg_list),
             res.bz,
             res.gamma_centered,
+            ef,
             cmap_name,
             cmin,
             cmax,
             max_val,
         )
-        self._finalize_figure(fig, show=show, block=block)
+        self._finalize_figure(fig, savefig=out_path, show=show, block=block)
         return fig, ax
 
     def weightedPlot(
         self,
         *,
+        fermi_energy: float | None = None,
+        colormap: str | None = None,
+        color_limits: tuple[float, float] | None = None,
+        wf_indices_1based: tuple[int, ...] | None = None,
+        savefig: Path | None = None,
         show: bool = True,
         block: bool = False,
     ) -> tuple[Figure, Axes]:
@@ -1072,10 +1184,11 @@ class Fermi2DPlotter:
                 "weightedPlot requires Wannier-projected weights; specify --wf."
             )
 
-        if self.config.wf_indices_1based is not None:
-            wf_str = ",".join(str(i) for i in self.config.wf_indices_1based)
+        wf_1b = wf_indices_1based if wf_indices_1based is not None else self.config.wf_indices_1based
+        if wf_1b is not None:
+            wf_str = ",".join(str(i) for i in wf_1b)
             if len(wf_str) > 24:
-                wf_str = f"{len(self.config.wf_indices_1based)} WFs"
+                wf_str = f"{len(wf_1b)} WFs"
             label = f"Wannier weight (WF: {wf_str})"
         else:
             label = "Wannier projection weight"
@@ -1085,6 +1198,10 @@ class Fermi2DPlotter:
             colorbar_label=label,
             default_clim=DEFAULT_COLOR_LIMITS,
             plot_name="weightedPlot",
+            fermi_energy=fermi_energy,
+            colormap=colormap,
+            color_limits=color_limits,
+            savefig=savefig,
             show=show,
             block=block,
         )
@@ -1092,6 +1209,10 @@ class Fermi2DPlotter:
     def velocityPlot(
         self,
         *,
+        fermi_energy: float | None = None,
+        colormap: str | None = None,
+        color_limits: tuple[float, float] | None = None,
+        savefig: Path | None = None,
         show: bool = True,
         block: bool = False,
     ) -> tuple[Figure, Axes]:
@@ -1106,6 +1227,238 @@ class Fermi2DPlotter:
             colorbar_label=r"$|\nabla_{\mathbf{k}} E|$ (eV$\cdot\mathrm{\AA}$)",
             default_clim=None,
             plot_name="velocityPlot",
+            fermi_energy=fermi_energy,
+            colormap=colormap,
+            color_limits=color_limits,
+            savefig=savefig,
+            show=show,
+            block=block,
+        )
+
+
+class Fermi2DWorkflow:
+    """Stateful 2D Fermi-surface workflow separating setup, diagonalization, and plotting.
+
+    Example::
+
+        wf = Fermi2DWorkflow(config)
+        wf.run(fixed_axis="ky", fixed_value=0.0, bz=True, keep_eigenvectors=True)
+        wf.plot()                                # plain Fermi contours
+        wf.plot(wf="1-6", cmap="plasma")         # reuses eigenvectors, no re-diag!
+        wf.plot(fermi_velocity=True, cmap="inferno")  # caches result.fermi_velocity!
+        wf.plot(fermi_velocity=True, fermi_energy=5.9)  # instant cache hit, raw energies unshifted!
+    """
+
+    def __init__(
+        self,
+        config: Fermi2DConfig,
+        *,
+        hr: HRData | None = None,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        config.validate()
+        self.config = config
+        self.logger = configure_logging(config.verbosity, logger=logger)
+        self.hr: HRData | None = hr
+        self.result: Fermi2DResult | None = None
+
+        if self.hr is None:
+            assert self.config.hr_path is not None
+            spinors = (
+                self.config.spin_metadata.spinors
+                if self.config.spin_metadata is not None
+                else False
+            )
+            spin_order = (
+                self.config.spin_metadata.spin_order
+                if self.config.spin_metadata is not None
+                else None
+            )
+            self.hr = read_hr_dat(
+                self.config.hr_path,
+                divide_by_degeneracy=self.config.divide_by_degeneracy,
+                spinors=spinors,
+                spin_order=spin_order,
+                verbosity=self.config.verbosity,
+                logger=self.logger,
+            )
+
+        if (
+            self.config.wout is not None
+            and self.config.wout.num_wann is not None
+            and self.config.wout.num_wann != self.hr.num_wann
+        ):
+            raise Fermi2DError(
+                f"Mismatch between .wout num_wann ({self.config.wout.num_wann}) and "
+                f"_hr.dat num_wann ({self.hr.num_wann})."
+            )
+
+    def run(
+        self,
+        *,
+        fixed_axis: FixedAxis | None = None,
+        fixed_value: float | None = None,
+        gamma_centered: bool | None = None,
+        bz: bool | None = None,
+        grid: tuple[int, int] | None = None,
+        keep_eigenvectors: bool = False,
+    ) -> Fermi2DResult:
+        """Build the 2D k-mesh and diagonalize :math:`H(\\mathbf{k})` (populates ``self.result``).
+
+        Optional plane/mesh overrides update ``self.config`` before running and
+        replace any previous ``self.result`` cleanly.
+        """
+        if fixed_axis is not None:
+            self.config.fixed_axis = fixed_axis
+        if fixed_value is not None:
+            self.config.fixed_value = float(fixed_value)
+        if gamma_centered is not None:
+            self.config.gamma_centered = bool(gamma_centered)
+        if bz is not None:
+            self.config.bz = bool(bz)
+        if grid is not None:
+            self.config.grid = (int(grid[0]), int(grid[1]))
+
+        self.config.validate()
+
+        assert self.hr is not None
+        calculator = Fermi2DCalculator(
+            self.hr,
+            self.config,
+            wout=self.config.wout,
+            logger=self.logger,
+        )
+        self.result = calculator.run(keep_eigenvectors=keep_eigenvectors)
+        return self.result
+
+    def plot(
+        self,
+        *,
+        wf: str | Sequence[str | int] | None = _UNSET,
+        fermi_velocity: bool = _UNSET,
+        fermi_energy: float | None = None,
+        colormap: str | None = None,
+        color_limits: tuple[float, float] | None = None,
+        savefig: str | Path | None = None,
+        show: bool = True,
+        block: bool = False,
+    ) -> tuple[Figure, Axes]:
+        """Plot 2D Fermi surface from ``self.result`` without re-diagonalizing or mutating raw data.
+
+        Derived projections (``self.result.weights`` and
+        ``self.result.fermi_velocity``) are computed from
+        ``self.result.eigenvectors`` and cached on ``self.result``.
+        """
+        if self.result is None:
+            raise Fermi2DError("Fermi2DWorkflow.run() must be called before plot().")
+
+        if color_limits is not None and color_limits[0] >= color_limits[1]:
+            raise Fermi2DError(
+                f"Invalid color limits {color_limits}: CMIN must be strictly less than CMAX."
+            )
+
+        # Resolve plot mode cleanly: explicit args override config defaults.
+        if wf is not _UNSET and wf is not None and fermi_velocity is True:
+            raise Fermi2DError(
+                "Options wf and fermi_velocity=True are mutually exclusive in plot()."
+            )
+
+        if fermi_velocity is True:
+            use_velocity = True
+            wf_1based: tuple[int, ...] | None = None
+        elif wf is not _UNSET and wf is not None:
+            use_velocity = False
+            try:
+                wf_1based = parse_wf_indices(wf)
+            except BandsError as exc:
+                raise Fermi2DError(str(exc)) from exc
+        elif fermi_velocity is False and wf is _UNSET:
+            use_velocity = False
+            wf_1based = self.config.wf_indices_1based
+        elif wf is None and fermi_velocity is _UNSET:
+            use_velocity = self.config.fermi_velocity
+            wf_1based = None
+        elif wf is None and fermi_velocity is False:
+            use_velocity = False
+            wf_1based = None
+        else:
+            use_velocity = self.config.fermi_velocity
+            wf_1based = self.config.wf_indices_1based
+
+        assert self.hr is not None
+        out_path = Path(savefig) if savefig is not None else None
+        plotter = Fermi2DPlotter(
+            self.result,
+            self.config,
+            wout=self.config.wout,
+            logger=self.logger,
+        )
+
+        if use_velocity:
+            if self.result.fermi_velocity is None:
+                if self.result.eigenvectors is None:
+                    raise Fermi2DError(
+                        "Eigenvectors were not kept during Fermi2DWorkflow.run(); "
+                        "re-run with keep_eigenvectors=True (or set fermi_velocity=True "
+                        "before run()) to compute |grad_k E| without re-diagonalizing."
+                    )
+                vel_cell = _extract_lattice_vectors(self.config.wout)
+                self.result.fermi_velocity = compute_velocity_from_eigenvectors(
+                    self.hr,
+                    self.result.k_frac_grid,
+                    self.result.eigenvectors,
+                    vel_cell,
+                )
+            return plotter.velocityPlot(
+                fermi_energy=fermi_energy,
+                colormap=colormap,
+                color_limits=color_limits,
+                savefig=out_path,
+                show=show,
+                block=block,
+            )
+
+        if wf_1based is not None:
+            if wf_1based[-1] > self.hr.num_wann:
+                raise Fermi2DError(
+                    f"Wannier function index {wf_1based[-1]} exceeds num_wann={self.hr.num_wann} "
+                    f"(valid 1-based range: 1..{self.hr.num_wann})."
+                )
+            wf_0based = tuple(i - 1 for i in wf_1based)
+
+            if (
+                self.result.weights is None
+                or self.result.wf_indices_0based != wf_0based
+            ):
+                if self.result.eigenvectors is None:
+                    raise Fermi2DError(
+                        "Eigenvectors were not kept during Fermi2DWorkflow.run(); "
+                        "re-run with keep_eigenvectors=True to compute new --wf projections "
+                        "without re-diagonalizing."
+                    )
+                if self.config.verbosity >= 0:
+                    print(
+                        f"Wannier functions (1-based -> 0-based Python): "
+                        f"{list(wf_1based)} -> {list(wf_0based)}"
+                    )
+                self.result.weights = compute_weights_from_eigenvectors(
+                    self.result.eigenvectors, wf_0based
+                )
+                self.result.wf_indices_0based = wf_0based
+
+            return plotter.weightedPlot(
+                fermi_energy=fermi_energy,
+                colormap=colormap,
+                color_limits=color_limits,
+                wf_indices_1based=wf_1based,
+                savefig=out_path,
+                show=show,
+                block=block,
+            )
+
+        return plotter.simplePlot(
+            fermi_energy=fermi_energy,
+            savefig=out_path,
             show=show,
             block=block,
         )
@@ -1114,48 +1467,13 @@ class Fermi2DPlotter:
 def run_fermi2d_workflow(
     config: Fermi2DConfig,
     *,
+    keep_eigenvectors: bool = False,
     show: bool = True,
     block: bool = False,
     logger: logging.Logger | None = None,
 ) -> tuple[Fermi2DResult, Figure, Axes]:
-    """Execute the ``fermi2D`` workflow: load ``_hr.dat``, compute 2D slice, and plot.
-
-    Dispatches to :meth:`Fermi2DPlotter.weightedPlot` when ``--wf`` is specified,
-    or :meth:`Fermi2DPlotter.simplePlot` otherwise.
-    """
-    config.validate()
-    log = configure_logging(config.verbosity, logger=logger)
-
-    assert config.hr_path is not None
-    spinors = config.spin_metadata.spinors if config.spin_metadata is not None else False
-    spin_order = config.spin_metadata.spin_order if config.spin_metadata is not None else None
-    hr = read_hr_dat(
-        config.hr_path,
-        divide_by_degeneracy=config.divide_by_degeneracy,
-        spinors=spinors,
-        spin_order=spin_order,
-        verbosity=config.verbosity,
-        logger=log,
-    )
-
-    if (
-        config.wout is not None
-        and config.wout.num_wann is not None
-        and config.wout.num_wann != hr.num_wann
-    ):
-        raise Fermi2DError(
-            f"Mismatch between .wout num_wann ({config.wout.num_wann}) and "
-            f"_hr.dat num_wann ({hr.num_wann})."
-        )
-
-    calculator = Fermi2DCalculator(hr, config, wout=config.wout, logger=log)
-    result = calculator.run()
-
-    plotter = Fermi2DPlotter(result, config, wout=config.wout, logger=log)
-    if config.fermi_velocity:
-        fig, ax = plotter.velocityPlot(show=show, block=block)
-    elif config.wf_indices_1based is not None:
-        fig, ax = plotter.weightedPlot(show=show, block=block)
-    else:
-        fig, ax = plotter.simplePlot(show=show, block=block)
+    """Convenience wrapper executing :class:`Fermi2DWorkflow` ``run()`` + ``plot()``."""
+    workflow = Fermi2DWorkflow(config, logger=logger)
+    result = workflow.run(keep_eigenvectors=keep_eigenvectors)
+    fig, ax = workflow.plot(show=show, block=block)
     return result, fig, ax

@@ -19,7 +19,7 @@ import argparse
 import logging
 import re
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TextIO
@@ -2299,3 +2299,367 @@ def read_hr_dat(
         hr.r_zero_index,
     )
     return hr
+
+
+# ---------------------------------------------------------------------------
+# Auto-generated standalone library script helper (script.py / script_N.py)
+# ---------------------------------------------------------------------------
+
+
+def _default_repo_root() -> Path:
+    """Return the local ``qm-wannier`` repository root directory."""
+    return Path(__file__).resolve().parents[2]
+
+
+def resolve_script_output_path(
+    directory: str | Path = ".",
+    *,
+    base_name: str = "script",
+    extension: str = ".py",
+    logger: logging.Logger | None = None,
+) -> tuple[Path, bool]:
+    """Choose ``script.py`` (or sequential ``script_1.py``, ``script_2.py``, ...) in ``directory``.
+
+    If ``script.py`` already exists, finds the lowest unused sequential suffix
+    and logs a ``WARNING`` hinting that ``--no-code`` disables auto-generation.
+
+    Returns:
+        ``(output_path, used_sequential_name)``.
+    """
+    out_dir = Path(directory)
+    primary = out_dir / f"{base_name}{extension}"
+    if not primary.exists():
+        return primary, False
+
+    idx = 1
+    while True:
+        candidate = out_dir / f"{base_name}_{idx}{extension}"
+        if not candidate.exists():
+            if logger is not None:
+                logger.warning(
+                    "%r already exists; writing auto-generated script to %r instead. "
+                    "Use --no-code to disable automatic script generation.",
+                    primary.name,
+                    candidate.name,
+                )
+            return candidate, True
+        idx += 1
+
+
+def _format_fermi_input_literal(fermi_input: float | str | Path | None) -> str:
+    """Format the ``fermi=...`` input argument for ``load_calculation_inputs``."""
+    if fermi_input is None:
+        return "None"
+    if isinstance(fermi_input, (int, float)) and not isinstance(fermi_input, bool):
+        return repr(float(fermi_input))
+    raw = str(fermi_input)
+    try:
+        return repr(float(raw))
+    except ValueError:
+        return repr(raw)
+
+
+def _format_fermi_source_comment(
+    fermi_input: float | str | Path | None,
+    fermi_energy_known: bool,
+) -> str:
+    """Build a short human-readable comment explaining where ``fermi_energy`` came from."""
+    if not fermi_energy_known:
+        return "Fermi energy in eV (default; not found in inputs — edit if needed)"
+    if fermi_input is None:
+        return "Fermi energy in eV (from .wout)"
+    raw = str(fermi_input)
+    try:
+        float(raw)
+        return "Fermi energy in eV (explicit value)"
+    except ValueError:
+        return f"Fermi energy in eV (resolved from {raw})"
+
+
+def render_workflow_script(
+    command: Literal["bands", "fermi2D"],
+    *,
+    wout: str | Path | None = None,
+    hr_path: str | Path,
+    fermi_input: float | str | Path | None = None,
+    fermi_energy: float = 0.0,
+    fermi_energy_known: bool = True,
+    strict: bool = False,
+    spinors: bool | None = None,
+    spin_order: SpinOrder | None = None,
+    divide_by_degeneracy: bool = True,
+    verbosity: int = 0,
+    # bands-specific options
+    kpath: str | None = None,
+    num_ticks: int = 50,
+    energy_limits: tuple[float, float] = (-4.0, 4.0),
+    # fermi2D-specific options
+    fixed_axis: Literal["kx", "ky", "kz"] = "kz",
+    fixed_value: float = 0.0,
+    gamma_centered: bool = False,
+    bz: bool = False,
+    grid: tuple[int, int] = (61, 61),
+    fermi_velocity: bool = False,
+    # shared plotting options
+    wf: Sequence[int] | None = None,
+    colormap: str = "viridis",
+    color_limits: tuple[float, float] | None = None,
+    savefig: str | Path | None = None,
+    repo_root: str | Path | None = None,
+) -> str:
+    """Render a standalone, physicist-friendly Python script reproducing a CLI workflow.
+
+    Args:
+        command: Either ``"bands"`` or ``"fermi2D"``.
+        wout: Path to ``.wout`` file (or ``None`` for automatic ``./`` search).
+        hr_path: Path to Wannier90 ``seedname_hr.dat``.
+        fermi_input: Original ``-f`` / ``--fermi`` input (float, ``OUTCAR``, ``.win``, or ``None``).
+        fermi_energy: Resolved numeric Fermi energy in **eV** written explicitly into ``plot()``.
+        fermi_energy_known: Whether ``fermi_energy`` was found in inputs (controls comment wording).
+        repo_root: Repository path embedded in the ``ModuleNotFoundError`` install hint.
+
+    Returns:
+        Complete Python source text ending with a newline.
+    """
+    if command not in ("bands", "fermi2D"):
+        raise QMWannierIOError(
+            f"Auto-generated scripts are supported for 'bands' and 'fermi2D', got {command!r}."
+        )
+
+    install_dir = Path(repo_root).resolve() if repo_root is not None else _default_repo_root()
+    wout_lit = repr(str(wout)) if wout is not None else "None"
+    hr_lit = repr(str(hr_path))
+    fermi_in_lit = _format_fermi_input_literal(fermi_input)
+    fermi_comment = _format_fermi_source_comment(fermi_input, fermi_energy_known)
+    wf_lit = repr([int(i) for i in wf]) if wf is not None else "None"
+    savefig_lit = repr(str(savefig)) if savefig is not None else "None"
+    clim_lit = (
+        repr((float(color_limits[0]), float(color_limits[1])))
+        if color_limits is not None
+        else "None"
+    )
+
+    if command == "bands":
+        import_symbols = (
+            "        BandPlotConfig,\n"
+            "        BandsWorkflow,\n"
+            "        configure_logging,\n"
+            "        load_calculation_inputs,\n"
+        )
+        intro_comment = (
+            "# This standalone Python script reproduces your band-structure calculation\n"
+            "# using `qm_wannier` as a library. Because diagonalizing H(k) in `wf.run()`\n"
+            "# is separated from plotting in `wf.plot()`, you can call `wf.plot(...)`\n"
+            "# repeatedly below with different Wannier orbitals, energy windows, or\n"
+            "# colormaps without repeating the heavy calculation.\n"
+        )
+        elim_lit = repr((float(energy_limits[0]), float(energy_limits[1])))
+        default_fig_name = "bands.png"
+        example_tweaks = (
+            '#   ax.set_title("Custom band structure", fontsize=14)\n'
+            "#   ax.set_ylim(-2.0, 2.0)\n"
+            "#   fig.set_size_inches(6.5, 4.5)\n"
+        )
+        workflow_block = f"""# 3. Configure the tight-binding Hamiltonian input
+config = BandPlotConfig(
+    wout=wout,
+    spin_metadata=spin_meta,
+    hr_path=Path({hr_lit}),
+    fermi_energy=fermi_energy,
+    divide_by_degeneracy={divide_by_degeneracy!r},  # Divide H(R) by Wigner-Seitz degeneracy g(R)
+    verbosity={int(verbosity)!r},
+)
+
+# 4. Set up the workflow and diagonalize H(k) along the high-symmetry k-path
+#    (Heavy step: you only need to re-run this if you change `kpath` or `num_ticks`.)
+wf = BandsWorkflow(config, logger=logger)
+wf.run(
+    kpath={kpath!r},  # High-symmetry path; separate disconnected segments with spaces
+    num_ticks={int(num_ticks)!r},  # k-points along the reference leg (increase for smoother curves)
+    keep_eigenvectors=True,  # Needed to change `wf` projections in plot() without re-running
+)
+
+# 5. Build the band-structure figure (returned as Matplotlib `fig, ax` for fine-tuning)
+#    Tip: Duplicate or modify wf.plot(...) to test other Wannier orbitals, energy windows,
+#    or Fermi shifts instantly using the cached data in `wf.result`.
+fig, ax = wf.plot(
+    wf={wf_lit},  # 1-based Wannier indices (e.g. [30, 46, 48] or "1-6"); None = plain bands
+    energy_limits={elim_lit},  # Y-axis window (E_min, E_max) in eV relative to E_F
+    fermi_energy={float(fermi_energy)!r},  # {fermi_comment}
+    colormap={str(colormap)!r},  # Matplotlib colormap (e.g. "viridis", "plasma", "coolwarm", "jet")
+    color_limits={clim_lit},  # Colorbar saturation limits (cmin, cmax) for orbital weight
+    show=False,  # Defer displaying/saving so you can customize `fig` and `ax` below
+)
+"""
+    else:
+        import_symbols = (
+            "        Fermi2DConfig,\n"
+            "        Fermi2DWorkflow,\n"
+            "        configure_logging,\n"
+            "        load_calculation_inputs,\n"
+        )
+        intro_comment = (
+            "# This standalone Python script reproduces your 2D Fermi-surface calculation\n"
+            "# using `qm_wannier` as a library. Because diagonalizing H(k) on the 2D mesh\n"
+            "# in `wf_f2d.run()` is separated from plotting in `wf_f2d.plot()`, you can\n"
+            "# adjust the Fermi energy, colormap, or projections below without re-running.\n"
+        )
+        keep_evecs = bool(wf is not None or fermi_velocity)
+        grid_lit = repr((int(grid[0]), int(grid[1])))
+        default_fig_name = "fermi2d.png"
+        example_tweaks = (
+            '#   ax.set_title("Custom 2D Fermi surface", fontsize=14)\n'
+            '#   ax.set_xlabel(r"$k_x$", fontsize=13)\n'
+            "#   fig.set_size_inches(6.0, 6.0)\n"
+        )
+        workflow_block = f"""# 3. Configure the tight-binding Hamiltonian input
+config = Fermi2DConfig(
+    wout=wout,
+    spin_metadata=spin_meta,
+    hr_path=Path({hr_lit}),
+    fermi_energy=fermi_energy,
+    divide_by_degeneracy={divide_by_degeneracy!r},  # Divide H(R) by Wigner-Seitz degeneracy g(R)
+    verbosity={int(verbosity)!r},
+)
+
+# 4. Set up the workflow and diagonalize H(k) on the 2D reciprocal plane
+#    (Heavy step: only re-run this if you change the plane, BZ mode, or grid resolution.)
+wf_f2d = Fermi2DWorkflow(config, logger=logger)
+wf_f2d.run(
+    fixed_axis={fixed_axis!r},  # Plane normal axis: "kx", "ky", or "kz"
+    fixed_value={float(fixed_value)!r},  # Fractional coordinate along fixed_axis
+    gamma_centered={bool(gamma_centered)!r},  # True: [-0.5, 0.5]^2 centered at Gamma; False: [0, 1]^2
+    bz={bool(bz)!r},  # True: clip to exact 1st Brillouin zone (Ang^-1); False: fractional box
+    grid={grid_lit},  # 2D k-mesh resolution (nx, ny)
+    keep_eigenvectors={keep_evecs!r},  # Set True to switch `wf` or `fermi_velocity` in plot() without re-running (uses more RAM)
+)
+
+# 5. Build the 2D Fermi-surface figure (returned as Matplotlib `fig, ax` for fine-tuning)
+#    Tip: Call wf_f2d.plot(...) again with a shifted `fermi_energy` (e.g. doping study)
+#    or different `wf` / `fermi_velocity` (when keep_eigenvectors=True) without re-diagonalizing.
+fig, ax = wf_f2d.plot(
+    wf={wf_lit},  # 1-based Wannier indices (e.g. [30, 46, 48] or "1-6"); mutually exclusive with fermi_velocity=True
+    fermi_velocity={bool(fermi_velocity)!r},  # True: color contours by |grad_k E| (eV*Ang); mutually exclusive with `wf`
+    fermi_energy={float(fermi_energy)!r},  # {fermi_comment}
+    colormap={str(colormap)!r},  # Matplotlib colormap (e.g. "viridis", "plasma", "inferno", "jet")
+    color_limits={clim_lit},  # Colorbar (cmin, cmax); None = auto for velocity or (0.0, 1.0) for orbital weight
+    show=False,  # Defer displaying/saving so you can customize `fig` and `ax` below
+)
+"""
+
+    if savefig is not None:
+        finalize_block = (
+            "# 6. Fine-tune and save (or display) the figure with Matplotlib\n"
+            "# Example tweaks (uncomment and edit as needed):\n"
+            f"{example_tweaks}"
+            f"fig.savefig({savefig_lit}, dpi=300, bbox_inches=\"tight\")\n"
+            "# plt.show()  # Uncomment to open an interactive window instead of only saving\n"
+        )
+    else:
+        finalize_block = (
+            "# 6. Fine-tune and display (or save) the figure with Matplotlib\n"
+            "# Example tweaks (uncomment and edit as needed):\n"
+            f"{example_tweaks}"
+            f'#   fig.savefig({default_fig_name!r}, dpi=300, bbox_inches="tight")\n'
+            "plt.show()\n"
+        )
+
+    return f"""#!/usr/bin/env python3
+# qm-wannier auto-generated script
+#
+{intro_comment}
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+
+try:
+    from qm_wannier import (
+{import_symbols}    )
+except ModuleNotFoundError as exc:
+    raise SystemExit(
+        "Could not import 'qm_wannier'. Install it into your active Python environment with:\\n"
+        "  cd {install_dir} && pip install -e ."
+    ) from exc
+
+
+# 1. Logging verbosity: -1=quiet (ERROR), 0=default (WARNING), 1=info (-v), 2=debug (-vv)
+logger = configure_logging(verbosity={int(verbosity)!r})
+
+# 2. Load crystal structure (.wout), companion .win, Fermi source, and spin/SOC metadata
+wout, fermi_energy, spin_meta = load_calculation_inputs(
+    wout={wout_lit},  # Path to .wout file, or None to auto-search './'
+    fermi={fermi_in_lit},  # Path to OUTCAR / .win, a float (eV), or None
+    strict={bool(strict)!r},
+    spinors={spinors!r},  # None = auto-detect SOC; set True/False to override
+    spin_order={spin_order!r},  # None = auto ('interleaved' or 'blocked')
+    verbosity={int(verbosity)!r},
+    logger=logger,
+)
+
+{workflow_block}
+{finalize_block}"""
+
+
+def write_workflow_script(
+    command: Literal["bands", "fermi2D"],
+    *,
+    directory: str | Path = ".",
+    wout: str | Path | None = None,
+    hr_path: str | Path,
+    fermi_input: float | str | Path | None = None,
+    fermi_energy: float = 0.0,
+    fermi_energy_known: bool = True,
+    strict: bool = False,
+    spinors: bool | None = None,
+    spin_order: SpinOrder | None = None,
+    divide_by_degeneracy: bool = True,
+    verbosity: int = 0,
+    kpath: str | None = None,
+    num_ticks: int = 50,
+    energy_limits: tuple[float, float] = (-4.0, 4.0),
+    fixed_axis: Literal["kx", "ky", "kz"] = "kz",
+    fixed_value: float = 0.0,
+    gamma_centered: bool = False,
+    bz: bool = False,
+    grid: tuple[int, int] = (61, 61),
+    fermi_velocity: bool = False,
+    wf: Sequence[int] | None = None,
+    colormap: str = "viridis",
+    color_limits: tuple[float, float] | None = None,
+    savefig: str | Path | None = None,
+    repo_root: str | Path | None = None,
+    logger: logging.Logger | None = None,
+) -> Path:
+    """Generate and write ``script.py`` (or ``script_N.py``) to ``directory``."""
+    out_path, used_seq = resolve_script_output_path(directory, logger=logger)
+    content = render_workflow_script(
+        command,
+        wout=wout,
+        hr_path=hr_path,
+        fermi_input=fermi_input,
+        fermi_energy=fermi_energy,
+        fermi_energy_known=fermi_energy_known,
+        strict=strict,
+        spinors=spinors,
+        spin_order=spin_order,
+        divide_by_degeneracy=divide_by_degeneracy,
+        verbosity=verbosity,
+        kpath=kpath,
+        num_ticks=num_ticks,
+        energy_limits=energy_limits,
+        fixed_axis=fixed_axis,
+        fixed_value=fixed_value,
+        gamma_centered=gamma_centered,
+        bz=bz,
+        grid=grid,
+        fermi_velocity=fermi_velocity,
+        wf=wf,
+        colormap=colormap,
+        color_limits=color_limits,
+        savefig=savefig,
+        repo_root=repo_root,
+    )
+    out_path.write_text(content, encoding="utf-8")
+    if logger is not None and not used_seq:
+        logger.info("Wrote auto-generated Python script to %s", out_path)
+    return out_path

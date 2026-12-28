@@ -1,625 +1,169 @@
 #!/usr/bin/env python3
-"""Main user-facing CLI for qm-wannier post-processing and diagnostics."""
+"""Main user-facing CLI for qm-wannier.
+
+Intentionally kept concise so it doubles as a readable high-level blueprint for
+using ``qm_wannier`` as a Python library. All ``argparse`` definitions and CLI
+normalization live in :mod:`qm_wannier.cli`.
+"""
 
 from __future__ import annotations
 
-import argparse
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # Allow running directly from the repository without prior `pip install -e .`.
 try:
     import qm_wannier  # noqa: F401
 except ImportError:
-    _SRC_DIR = Path(__file__).resolve().parent.parent / "src"
+    _SRC_DIR = _REPO_ROOT / "src"
     if _SRC_DIR.is_dir():
         sys.path.insert(0, str(_SRC_DIR))
 
-from qm_wannier.bands import BandPlotConfig, BandsError, run_bands_workflow
-from qm_wannier.fermi2d import (
-    DEFAULT_FERMI2D_GRID,
-    Fermi2DConfig,
-    Fermi2DError,
-    FixedAxis,
-    run_fermi2d_workflow,
+from qm_wannier.bands import (
+    DEFAULT_COLOR_LIMITS,
+    DEFAULT_COLORMAP,
+    DEFAULT_ENERGY_LIMITS,
+    DEFAULT_NUM_TICKS,
+    BandsError,
+    BandsWorkflow,
 )
+from qm_wannier.cli import (
+    build_arg_parser,
+    build_band_config,
+    build_fermi2d_config,
+    load_calculation_inputs,
+    parse_cli_args,
+    print_wout_summary,
+)
+from qm_wannier.fermi2d import Fermi2DError, Fermi2DWorkflow
 from qm_wannier.io import (
     QMWannierIOError,
-    SpinMetadata,
-    SpinOrder,
-    VaspData,
-    VaspParser,
-    WinData,
-    WinParser,
-    WoutData,
-    WoutParser,
-    add_verbosity_args,
     configure_logging,
-    find_companion_win,
-    resolve_spin_metadata,
-    verbosity_from_args,
+    write_workflow_script,
 )
 
-
-def _add_wout_args(
-    parser: argparse.ArgumentParser,
-    *,
-    suppress_default: bool = False,
-) -> None:
-    """Add ``--wout`` and ``--strict`` options shared across top-level and subcommands."""
-    wout_kwargs: dict[str, object] = {
-        "nargs": "?",
-        "const": Path("."),
-        "type": Path,
-        "default": argparse.SUPPRESS if suppress_default else None,
-        "help": (
-            "Path to a Wannier90 .wout file or directory to smart-search "
-            "(defaults to './' when omitted)."
-        ),
-    }
-    strict_kwargs: dict[str, object] = {
-        "action": "store_true",
-        "help": "Fail immediately on Stage-1/Stage-2 .wout parse mismatches.",
-    }
-    if suppress_default:
-        strict_kwargs["default"] = argparse.SUPPRESS
-    parser.add_argument("--wout", **wout_kwargs)  # type: ignore[arg-type]
-    parser.add_argument("--strict", **strict_kwargs)  # type: ignore[arg-type]
-
-    spin_group = parser.add_mutually_exclusive_group()
-    spinors_kwargs: dict[str, object] = {
-        "action": "store_true",
-        "dest": "spinors_override",
-        "help": "Force spinor (SOC) mode instead of auto-detecting from .win / OUTCAR / .wout.",
-    }
-    no_spinors_kwargs: dict[str, object] = {
-        "action": "store_false",
-        "dest": "spinors_override",
-        "help": "Force non-spinor mode instead of auto-detecting.",
-    }
-    order_kwargs: dict[str, object] = {
-        "choices": ("interleaved", "blocked"),
-        "default": argparse.SUPPRESS if suppress_default else None,
-        "dest": "spin_order",
-        "help": "Spinor basis ordering when spinors are active (default: interleaved).",
-    }
-    if suppress_default:
-        spinors_kwargs["default"] = argparse.SUPPRESS
-        no_spinors_kwargs["default"] = argparse.SUPPRESS
-    else:
-        spinors_kwargs["default"] = None
-    spin_group.add_argument("--spinors", **spinors_kwargs)  # type: ignore[arg-type]
-    spin_group.add_argument("--no-spinors", **no_spinors_kwargs)  # type: ignore[arg-type]
-    parser.add_argument("--spin-order", **order_kwargs)  # type: ignore[arg-type]
-
-
-def build_arg_parser() -> argparse.ArgumentParser:
-    """Build the ``argparse`` CLI parser for ``qm-wannier``."""
-    parser = argparse.ArgumentParser(
-        prog="qm-wannier",
-        description=(
-            "Wannier90 post-processing, electronic-structure diagnostics, "
-            "and tight-binding calculations."
-        ),
-    )
-    _add_wout_args(parser)
-    add_verbosity_args(parser)
-
-    subparsers = parser.add_subparsers(
-        dest="command",
-        metavar="{bands,fermi2D}",
-        help="Available post-processing commands.",
-    )
-
-    # --- `bands` subparser ---
-    bands_parser = subparsers.add_parser(
-        "bands",
-        help="Calculate and/or plot electronic band structures.",
-        description=(
-            "Plot electronic band structures from a Wannier90 _hr.dat Hamiltonian "
-            "or a precomputed _band.dat file."
-        ),
-    )
-    source_group = bands_parser.add_mutually_exclusive_group(required=True)
-    source_group.add_argument(
-        "--hr",
-        type=Path,
-        default=None,
-        help="Path to Wannier90 seedname_hr.dat file (requires --kpath).",
-    )
-    source_group.add_argument(
-        "--band-dat",
-        type=Path,
-        default=None,
-        dest="band_dat",
-        help="Path to Wannier90 seedname_band.dat file (must not be combined with --kpath).",
-    )
-    bands_parser.add_argument(
-        "-e",
-        "--elim",
-        "--energy-limits",
-        nargs=2,
-        type=float,
-        metavar=("EMIN", "EMAX"),
-        default=None,
-        dest="energy_limits",
-        help="Energy window limits in eV (two floats: EMIN EMAX; default: -4 4).",
-    )
-    bands_parser.add_argument(
-        "-k",
-        "--kpath",
-        nargs="+",
-        type=str,
-        default=None,
-        metavar="SEG",
-        help=(
-            "High-symmetry k-point path, e.g. G-X-L, 'Gamma-X-M', "
-            "or 'G-X-M G-Y-N' (required with --hr; forbidden with --band-dat)."
-        ),
-    )
-    bands_parser.add_argument(
-        "--nticks",
-        "--num-ticks",
-        type=int,
-        default=None,
-        dest="num_ticks",
-        help="Number of k-point subdivisions along the reference leg (default: 50).",
-    )
-    bands_parser.add_argument(
-        "-f",
-        "--fermi",
-        "--fermi-energy",
-        type=str,
-        default=None,
-        metavar="EF_OR_FILE",
-        dest="fermi_energy",
-        help=(
-            "Fermi energy in eV (float) or path to a Wannier90 .win / VASP OUTCAR file. "
-            "If omitted or absent in the file, falls back to .wout or warns and uses 0.0 eV."
-        ),
-    )
-    bands_parser.add_argument(
-        "--wf",
-        nargs="+",
-        type=str,
-        default=None,
-        metavar="IDX",
-        help=(
-            "1-based Wannier function indices for color-weighted band plotting "
-            "(e.g. '--wf 1 2 12', '--wf 1,2,12', or '--wf 1-6'). Uses simplePlot when omitted."
-        ),
-    )
-    bands_parser.add_argument(
-        "--cmap",
-        "--colormap",
-        type=str,
-        default=None,
-        dest="colormap",
-        help="Matplotlib colormap name for --wf weighted band plots (default: viridis).",
-    )
-    bands_parser.add_argument(
-        "--clim",
-        nargs=2,
-        type=float,
-        metavar=("CMIN", "CMAX"),
-        default=None,
-        dest="color_limits",
-        help="Colorbar saturation limits (two floats: CMIN CMAX; default: 0 1).",
-    )
-    bands_parser.add_argument(
-        "--savefig",
-        type=Path,
-        default=None,
-        metavar="FILE",
-        help="Save the band-structure figure to FILE instead of displaying it.",
-    )
-    bands_parser.add_argument(
-        "--no-degeneracy-division",
-        action="store_true",
-        help="Keep raw H(R) values in read_hr_dat instead of dividing by g(R).",
-    )
-    _add_wout_args(bands_parser, suppress_default=True)
-    add_verbosity_args(bands_parser, suppress_default=True)
-
-    # --- `fermi2D` subparser ---
-    fermi2d_parser = subparsers.add_parser(
-        "fermi2D",
-        help="Calculate and plot 2D Fermi-surface cross-sections.",
-        description=(
-            "Plot 2D Fermi-surface cuts (plain or Wannier-weighted) on a fixed "
-            "kx, ky, or kz fractional plane (defaults to kz=0)."
-        ),
-    )
-    fermi2d_parser.add_argument(
-        "--hr",
-        type=Path,
-        required=True,
-        help="Path to Wannier90 seedname_hr.dat file.",
-    )
-    plane_group = fermi2d_parser.add_mutually_exclusive_group(required=False)
-    plane_group.add_argument(
-        "--kx",
-        type=float,
-        default=None,
-        help="Fix fractional kx plane (kx, ky, kz).",
-    )
-    plane_group.add_argument(
-        "--ky",
-        type=float,
-        default=None,
-        help="Fix fractional ky plane (kx, ky, kz).",
-    )
-    plane_group.add_argument(
-        "--kz",
-        type=float,
-        default=None,
-        help="Fix fractional kz plane (kx, ky, kz). Default when none given: --kz 0.0.",
-    )
-    fermi2d_parser.add_argument(
-        "--gamma",
-        action="store_true",
-        help="Center the 2D plot around Gamma ([-0.5, 0.5] x [-0.5, 0.5] instead of [0, 1] x [0, 1]).",
-    )
-    fermi2d_parser.add_argument(
-        "--bz",
-        action="store_true",
-        help="Plot a cross-section clipped to the exact 1st Brillouin zone polygon (in Ang^-1).",
-    )
-    fermi2d_parser.add_argument(
-        "--nk",
-        "--grid",
-        nargs="+",
-        type=int,
-        default=None,
-        dest="grid",
-        metavar="N",
-        help=(
-            f"2D k-mesh resolution: one int N (N x N) or two ints NX NY "
-            f"(default: {DEFAULT_FERMI2D_GRID[0]} x {DEFAULT_FERMI2D_GRID[1]})."
-        ),
-    )
-    fermi2d_parser.add_argument(
-        "-f",
-        "--fermi",
-        "--fermi-energy",
-        type=str,
-        default=None,
-        metavar="EF_OR_FILE",
-        dest="fermi_energy",
-        help=(
-            "Fermi energy in eV (float) or path to a Wannier90 .win / VASP OUTCAR file. "
-            "If omitted or absent in the file, falls back to .wout or warns and uses 0.0 eV."
-        ),
-    )
-    color_mode_group = fermi2d_parser.add_mutually_exclusive_group(required=False)
-    color_mode_group.add_argument(
-        "--wf",
-        nargs="+",
-        type=str,
-        default=None,
-        metavar="IDX",
-        help=(
-            "1-based Wannier function indices for color-weighted Fermi-surface plotting "
-            "(e.g. '--wf 1 2 12', '--wf 1,2,12', or '--wf 1-6'). Mutually exclusive with --velocity."
-        ),
-    )
-    color_mode_group.add_argument(
-        "--velocity",
-        "--fermi-velocity",
-        action="store_true",
-        dest="fermi_velocity",
-        help=(
-            "Color the 2D Fermi surface by the energy gradient magnitude |grad_k E| "
-            "(in eV*Ang, exact for non-orthogonal lattices). Mutually exclusive with --wf."
-        ),
-    )
-    fermi2d_parser.add_argument(
-        "--cmap",
-        "--colormap",
-        type=str,
-        default=None,
-        dest="colormap",
-        help="Matplotlib colormap name for --wf or --velocity plots (default: viridis).",
-    )
-    fermi2d_parser.add_argument(
-        "--clim",
-        nargs=2,
-        type=float,
-        metavar=("CMIN", "CMAX"),
-        default=None,
-        dest="color_limits",
-        help="Colorbar saturation limits (two floats: CMIN CMAX; default: 0 1 for --wf, auto for --velocity).",
-    )
-    fermi2d_parser.add_argument(
-        "--savefig",
-        type=Path,
-        default=None,
-        metavar="FILE",
-        help="Save the 2D Fermi-surface figure to FILE instead of displaying it.",
-    )
-    fermi2d_parser.add_argument(
-        "--no-degeneracy-division",
-        action="store_true",
-        help="Keep raw H(R) values in read_hr_dat instead of dividing by g(R).",
-    )
-    _add_wout_args(fermi2d_parser, suppress_default=True)
-    add_verbosity_args(fermi2d_parser, suppress_default=True)
-
-    return parser
-
-
-def _parse_wout_if_available(
-    wout_arg: Path | None,
-    *,
-    required: bool,
-    strict: bool,
-    verbosity: int,
-    logger,
-) -> WoutData | None:
-    """Parse ``.wout`` from ``wout_arg`` or via smart search in ``"./"``."""
-    wout_parser = WoutParser(
-        verbosity=verbosity,
-        strict=strict,
-        logger=logger,
-    )
-    if wout_arg is not None:
-        return wout_parser.parse_file(wout_arg)
-
-    try:
-        return wout_parser.parse_file(None)
-    except FileNotFoundError:
-        if required:
-            raise
-        logger.info("No .wout file found in './'; continuing without .wout metadata.")
-        return None
-
-
-def _resolve_fermi_cli_arg(
-    raw: str | None,
-    *,
-    strict: bool,
-    verbosity: int,
-    logger,
-) -> tuple[float | None, WinData | None, VaspData | None]:
-    """Resolve ``-f`` / ``--fermi`` as either a float (eV) or a ``.win`` / VASP ``OUT*`` file.
-
-    Returns ``(fermi_energy, win_data, vasp_data)`` so spinor metadata parsed
-    from the Fermi-level file is reused without re-reading disk.
-    """
-    if raw is None:
-        return None, None, None
-    try:
-        return float(raw), None, None
-    except ValueError:
-        pass
-
-    file_path = Path(raw)
-    win_data: WinData | None = None
-    vasp_data: VaspData | None = None
-
-    if file_path.suffix.lower() == ".win":
-        win_data = WinParser(
-            verbosity=verbosity,
-            strict=strict,
-            logger=logger,
-        ).parse_file(file_path)
-        ef = win_data.fermi_energy
-    elif "OUT" in file_path.name:
-        vasp_data = VaspParser(
-            verbosity=verbosity,
-            strict=strict,
-            logger=logger,
-        ).parse_file(file_path)
-        ef = vasp_data.fermi_energy
-    else:
-        raise QMWannierIOError(
-            f"Cannot determine Fermi-level file type for {file_path!r}: "
-            "expected a Wannier90 '.win' file or a VASP file containing 'OUT' (e.g., OUTCAR)."
-        )
-
-    if ef is None:
-        logger.warning(
-            "No Fermi energy found in %r; falling back to .wout or 0.0 eV.",
-            raw,
-        )
-    return ef, win_data, vasp_data
-
-
-def _load_companion_win(
-    wout: WoutData | None,
-    *,
-    strict: bool,
-    verbosity: int,
-    logger,
-) -> WinData | None:
-    """Parse a companion ``.win`` file next to ``wout`` if one exists."""
-    win_path = find_companion_win(wout.source if wout is not None else None)
-    if win_path is None:
-        return None
-    return WinParser(
-        verbosity=verbosity,
-        strict=strict,
-        logger=logger,
-    ).parse_file(win_path)
-
-
-def _print_wout_summary(wout: WoutData, spin_meta: SpinMetadata) -> None:
-    """Print a concise summary of a parsed Wannier90 ``.wout`` file and spin metadata."""
-    print(f"[wout] {wout.source}")
-    print(
-        f"  num_wann={wout.num_wann}, num_bands={wout.num_bands}, "
-        f"mp_grid={wout.mp_grid}, num_kpts={wout.num_kpts}"
-    )
-    print(
-        f"  spinors={spin_meta.spinors} (source={spin_meta.source}, "
-        f"spin_order={spin_meta.spin_order})"
-    )
-    print(
-        f"  units={wout.source_length_unit} -> {wout.length_unit}, "
-        f"volume={wout.cell_volume} Ang^3, atoms={len(wout.atoms)}"
-    )
-    print(
-        f"  omega_total={wout.omega_total} Ang^2 "
-        f"(I={wout.omega_i}, D={wout.omega_d}, OD={wout.omega_od})"
-    )
-    print(
-        f"  converged: disentanglement={wout.converged_disentanglement}, "
-        f"wannierise={wout.converged_wannierise}, warnings={len(wout.warnings)}"
-    )
+__all__ = ["build_arg_parser", "load_calculation_inputs", "main"]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point returning POSIX exit codes (0 on success, non-zero on error)."""
-    parser = build_arg_parser()
-    args = parser.parse_args(argv)
-    verbosity = verbosity_from_args(args)
-    logger = configure_logging(verbosity)
-    strict = bool(getattr(args, "strict", False))
-    wout_arg = getattr(args, "wout", None)
-    spinors_override: bool | None = getattr(args, "spinors_override", None)
-    spin_order_override: SpinOrder | None = getattr(args, "spin_order", None)
+    """High-level CLI workflow returning POSIX exit codes (0 on success, 1 on error)."""
+    args = parse_cli_args(argv)
+    logger = configure_logging(args.verbosity)
 
     try:
-        # Parse .wout upfront in main() if provided or discoverable in './'.
-        wout = _parse_wout_if_available(
-            wout_arg,
-            required=(args.command is None),
-            strict=strict,
-            verbosity=verbosity,
+        # Example (direct Python usage without CLI `args`):
+        #   wout, fermi_energy, spin_meta = load_calculation_inputs(
+        #       wout="wannier90.wout", fermi="OUTCAR", verbosity=1
+        #   )
+        wout, fermi_energy, spin_meta = load_calculation_inputs(
+            wout=args.wout,
+            fermi=args.fermi_raw,
+            require_wout=(args.command is None),
+            strict=args.strict,
+            spinors=args.spinors_override,
+            spin_order=args.spin_order,
+            verbosity=args.verbosity,
             logger=logger,
+        )
+        wout_for_script = (
+            wout.source if (wout is not None and wout.source is not None) else args.wout
         )
 
         if args.command == "bands":
-            kpath_raw = " ".join(args.kpath) if args.kpath is not None else None
-            energy_limits = (
-                (float(args.energy_limits[0]), float(args.energy_limits[1]))
-                if args.energy_limits is not None
-                else None
+            config = build_band_config(
+                args, wout=wout, spin_meta=spin_meta, fermi_energy=fermi_energy
             )
-            color_limits = (
-                (float(args.color_limits[0]), float(args.color_limits[1]))
-                if args.color_limits is not None
-                else None
-            )
-            fermi_energy, win_data, vasp_data = _resolve_fermi_cli_arg(
-                args.fermi_energy,
-                strict=strict,
-                verbosity=verbosity,
-                logger=logger,
-            )
-            if win_data is None:
-                win_data = _load_companion_win(
-                    wout, strict=strict, verbosity=verbosity, logger=logger
+            wf = BandsWorkflow(config, logger=logger)
+            result = wf.run()
+            if not args.no_code and config.hr_path is not None:
+                write_workflow_script(
+                    "bands",
+                    wout=wout_for_script,
+                    hr_path=config.hr_path,
+                    fermi_input=args.fermi_raw,
+                    fermi_energy=result.fermi_energy,
+                    fermi_energy_known=result.fermi_energy_known,
+                    strict=args.strict,
+                    spinors=args.spinors_override,
+                    spin_order=args.spin_order,
+                    divide_by_degeneracy=config.divide_by_degeneracy,
+                    verbosity=args.verbosity,
+                    kpath=config.kpath_raw,
+                    num_ticks=(
+                        config.num_ticks
+                        if config.num_ticks is not None
+                        else DEFAULT_NUM_TICKS
+                    ),
+                    energy_limits=(
+                        config.energy_limits
+                        if config.energy_limits is not None
+                        else DEFAULT_ENERGY_LIMITS
+                    ),
+                    wf=config.wf_indices_1based,
+                    colormap=(
+                        config.colormap if config.colormap is not None else DEFAULT_COLORMAP
+                    ),
+                    color_limits=(
+                        config.color_limits
+                        if config.color_limits is not None
+                        else DEFAULT_COLOR_LIMITS
+                    ),
+                    savefig=config.savefig,
+                    repo_root=_REPO_ROOT,
+                    logger=logger,
                 )
-            spin_meta = resolve_spin_metadata(
-                wout=wout,
-                win=win_data,
-                vasp=vasp_data,
-                explicit_spinors=spinors_override,
-                explicit_spin_order=spin_order_override,
-                verbosity=verbosity,
-                logger=logger,
+            wf.plot(show=True, block=True)
+        elif args.command == "fermi2D":
+            config = build_fermi2d_config(
+                args, wout=wout, spin_meta=spin_meta, fermi_energy=fermi_energy
             )
-            config = BandPlotConfig(
-                wout=wout,
-                spin_metadata=spin_meta,
-                hr_path=args.hr,
-                band_dat_path=args.band_dat,
-                kpath_raw=kpath_raw,
-                energy_limits=energy_limits,
-                num_ticks=args.num_ticks,
-                fermi_energy=fermi_energy,
-                wf_raw=args.wf,
-                colormap=args.colormap,
-                color_limits=color_limits,
-                savefig=args.savefig,
-                divide_by_degeneracy=not args.no_degeneracy_division,
-                verbosity=verbosity,
-            )
-            run_bands_workflow(config, show=True, block=True, logger=logger)
-            return 0
-
-        if args.command == "fermi2D":
-            fixed_axis: FixedAxis
-            fixed_value: float
-            if args.kx is not None:
-                fixed_axis, fixed_value = "kx", float(args.kx)
-            elif args.ky is not None:
-                fixed_axis, fixed_value = "ky", float(args.ky)
-            elif args.kz is not None:
-                fixed_axis, fixed_value = "kz", float(args.kz)
-            else:
-                fixed_axis, fixed_value = "kz", 0.0
-
-            if args.grid is None:
-                grid = DEFAULT_FERMI2D_GRID
-            elif len(args.grid) == 1:
-                grid = (int(args.grid[0]), int(args.grid[0]))
-            elif len(args.grid) == 2:
-                grid = (int(args.grid[0]), int(args.grid[1]))
-            else:
-                raise Fermi2DError("--nk / --grid expects 1 or 2 integers (N or NX NY).")
-
-            color_limits = (
-                (float(args.color_limits[0]), float(args.color_limits[1]))
-                if args.color_limits is not None
-                else None
-            )
-            fermi_energy, win_data, vasp_data = _resolve_fermi_cli_arg(
-                args.fermi_energy,
-                strict=strict,
-                verbosity=verbosity,
-                logger=logger,
-            )
-            if win_data is None:
-                win_data = _load_companion_win(
-                    wout, strict=strict, verbosity=verbosity, logger=logger
+            wf_f2d = Fermi2DWorkflow(config, logger=logger)
+            result = wf_f2d.run()
+            if not args.no_code and config.hr_path is not None:
+                f2d_clim = (
+                    config.color_limits
+                    if config.color_limits is not None
+                    else (
+                        DEFAULT_COLOR_LIMITS
+                        if config.wf_indices_1based is not None
+                        else None
+                    )
                 )
-            spin_meta = resolve_spin_metadata(
-                wout=wout,
-                win=win_data,
-                vasp=vasp_data,
-                explicit_spinors=spinors_override,
-                explicit_spin_order=spin_order_override,
-                verbosity=verbosity,
-                logger=logger,
-            )
-            config_f2d = Fermi2DConfig(
-                wout=wout,
-                spin_metadata=spin_meta,
-                hr_path=args.hr,
-                fixed_axis=fixed_axis,
-                fixed_value=fixed_value,
-                gamma_centered=bool(args.gamma),
-                bz=bool(args.bz),
-                grid=grid,
-                fermi_energy=fermi_energy,
-                wf_raw=args.wf,
-                fermi_velocity=bool(args.fermi_velocity),
-                colormap=args.colormap,
-                color_limits=color_limits,
-                savefig=args.savefig,
-                divide_by_degeneracy=not args.no_degeneracy_division,
-                verbosity=verbosity,
-            )
-            run_fermi2d_workflow(config_f2d, show=True, block=True, logger=logger)
-            return 0
+                write_workflow_script(
+                    "fermi2D",
+                    wout=wout_for_script,
+                    hr_path=config.hr_path,
+                    fermi_input=args.fermi_raw,
+                    fermi_energy=result.fermi_energy,
+                    fermi_energy_known=result.fermi_energy_known,
+                    strict=args.strict,
+                    spinors=args.spinors_override,
+                    spin_order=args.spin_order,
+                    divide_by_degeneracy=config.divide_by_degeneracy,
+                    verbosity=args.verbosity,
+                    fixed_axis=config.fixed_axis,
+                    fixed_value=config.fixed_value,
+                    gamma_centered=config.gamma_centered,
+                    bz=config.bz,
+                    grid=config.grid,
+                    wf=config.wf_indices_1based,
+                    fermi_velocity=config.fermi_velocity,
+                    colormap=(
+                        config.colormap if config.colormap is not None else DEFAULT_COLORMAP
+                    ),
+                    color_limits=f2d_clim,
+                    savefig=config.savefig,
+                    repo_root=_REPO_ROOT,
+                    logger=logger,
+                )
+            wf_f2d.plot(show=True, block=True)
+        else:
+            assert wout is not None
+            print_wout_summary(wout, spin_meta)
 
-        # Default (no subcommand): print parsed .wout summary + resolved spin metadata.
-        assert wout is not None
-        win_data = _load_companion_win(
-            wout, strict=strict, verbosity=verbosity, logger=logger
-        )
-        spin_meta = resolve_spin_metadata(
-            wout=wout,
-            win=win_data,
-            explicit_spinors=spinors_override,
-            explicit_spin_order=spin_order_override,
-            verbosity=verbosity,
-            logger=logger,
-        )
-        _print_wout_summary(wout, spin_meta)
     except (QMWannierIOError, BandsError, Fermi2DError, NotImplementedError, OSError) as exc:
         logger.error("%s", exc)
         return 1
