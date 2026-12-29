@@ -142,6 +142,7 @@ class Fermi3DConfig:
     wout: WoutData | None = None
     spin_metadata: SpinMetadata | None = None
     hr_path: Path | None = None
+    input_bxsf_path: Path | None = None
     grid: tuple[int, int, int] = DEFAULT_FERMI3D_GRID
     gamma_centered: bool = False
     bz: bool = False
@@ -158,6 +159,7 @@ class Fermi3DConfig:
     all_bands: bool = False
     no_plot: bool = False
     tr_symm: bool | None = None
+    use_sym: bool = True
     divide_by_degeneracy: bool = True
     verbosity: int = 0
 
@@ -173,8 +175,19 @@ class Fermi3DConfig:
 
     def validate(self) -> None:
         """Validate grid dimensions, Wannier indices, color limits, and options."""
-        if self.hr_path is None:
-            raise Fermi3DError("A Wannier90 _hr.dat file (--hr) must be provided for fermi3D.")
+        if self.hr_path is not None and self.input_bxsf_path is not None:
+            raise Fermi3DError(
+                "Options --hr and --in-bxsf/--input-bxsf are mutually exclusive; provide only one."
+            )
+        if self.hr_path is None and self.input_bxsf_path is None:
+            raise Fermi3DError(
+                "One of --hr (seedname_hr.dat) or --in-bxsf (.bxsf) must be provided for fermi3D."
+            )
+        if self.input_bxsf_path is not None and (self.wf_raw is not None or self.fermi_velocity):
+            raise Fermi3DError(
+                "Options --wf and --velocity require a tight-binding Hamiltonian (--hr) "
+                "and cannot be computed from a .bxsf energy grid alone."
+            )
 
         if len(self.grid) != 3:
             raise Fermi3DError(
@@ -297,6 +310,7 @@ class Fermi3DResult:
     bz_polyhedron: BZPolyhedron3D | None = None
     meshes: dict[int, FermiSurfaceMesh] = field(default_factory=dict)
     symmetry: Symmetry | None = None
+    recip_vectors: np.ndarray | None = None
 
     @property
     def grid(self) -> tuple[int, int, int]:
@@ -1030,6 +1044,178 @@ def write_bxsf(
     return out_path
 
 
+def read_bxsf(
+    path: str | Path,
+    *,
+    verbosity: int = 0,
+    logger: logging.Logger | None = None,
+) -> Fermi3DResult:
+    """Read an XCrySDen / Wannier90 ``.bxsf`` file and populate a :class:`Fermi3DResult`.
+
+    Converts the XCrySDen general periodic grid ``(nx+1, ny+1, nz+1)`` on
+    ``[0, 1]^3`` into the internal periodic ``(nx, ny, nz)`` grid on ``[0, 1)^3``
+    (verifying boundary periodicity and logging a warning if the boundary faces
+    do not wrap cleanly). Energies are read in **eV** and reciprocal spanning
+    vectors in **Å^-1** (stored on ``result.recip_vectors``).
+    """
+    log = configure_logging(verbosity, logger=logger)
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise Fermi3DError(f".bxsf file not found: {file_path}")
+
+    log.info("Reading .bxsf file: %s", file_path)
+    raw_lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+
+    fermi_energy: float | None = None
+    in_info = False
+    bandgrid_start: int | None = None
+
+    for idx, line in enumerate(raw_lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        upper = stripped.upper()
+        if upper.startswith("BEGIN_INFO"):
+            in_info = True
+            continue
+        if upper.startswith("END_INFO"):
+            in_info = False
+            continue
+        if in_info and upper.startswith("FERMI ENERGY"):
+            parts = stripped.split(":", 1)
+            if len(parts) == 2:
+                try:
+                    fermi_energy = float(parts[1].strip().split()[0])
+                except ValueError as exc:
+                    raise Fermi3DError(
+                        f"{file_path}: failed to parse Fermi Energy line {stripped!r}."
+                    ) from exc
+            continue
+        if upper.startswith("BEGIN_BANDGRID_3D"):
+            bandgrid_start = idx + 1
+            break
+
+    if bandgrid_start is None:
+        raise Fermi3DError(
+            f"{file_path}: missing 'BEGIN_BANDGRID_3D' section in .bxsf file."
+        )
+
+    # Collect non-empty, non-comment lines inside BEGIN_BANDGRID_3D ... END_BANDGRID_3D.
+    body_lines: list[str] = []
+    for line in raw_lines[bandgrid_start:]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.upper().startswith("END_BANDGRID_3D"):
+            break
+        body_lines.append(stripped)
+
+    if len(body_lines) < 7:
+        raise Fermi3DError(f"{file_path}: truncated BANDGRID_3D header in .bxsf file.")
+
+    try:
+        nbands = int(body_lines[0].split()[0])
+        nxp, nyp, nzp = (int(tok) for tok in body_lines[1].split()[:3])
+        _origin = np.array([float(tok) for tok in body_lines[2].split()[:3]], dtype=np.float64)
+        b1 = [float(tok) for tok in body_lines[3].split()[:3]]
+        b2 = [float(tok) for tok in body_lines[4].split()[:3]]
+        b3 = [float(tok) for tok in body_lines[5].split()[:3]]
+    except (ValueError, IndexError) as exc:
+        raise Fermi3DError(
+            f"{file_path}: malformed BANDGRID_3D header in .bxsf file."
+        ) from exc
+
+    if nbands < 1 or nxp < 2 or nyp < 2 or nzp < 2:
+        raise Fermi3DError(
+            f"{file_path}: invalid BANDGRID_3D dimensions nbands={nbands}, grid=({nxp}, {nyp}, {nzp})."
+        )
+
+    recip_vectors = np.array([b1, b2, b3], dtype=np.float64)
+    n_pts_gen = nxp * nyp * nzp
+
+    # Parse BAND: blocks.
+    band_chunks: list[list[str]] = []
+    current_tokens: list[str] | None = None
+    for line in body_lines[6:]:
+        if line.upper().startswith("BAND:"):
+            if current_tokens is not None:
+                band_chunks.append(current_tokens)
+            current_tokens = []
+        else:
+            if current_tokens is None:
+                raise Fermi3DError(
+                    f"{file_path}: encountered numeric data before first 'BAND:' header."
+                )
+            current_tokens.append(line)
+    if current_tokens is not None:
+        band_chunks.append(current_tokens)
+
+    if len(band_chunks) != nbands:
+        raise Fermi3DError(
+            f"{file_path}: header declares {nbands} bands, but found {len(band_chunks)} 'BAND:' blocks."
+        )
+
+    raw_energies = np.empty((nxp, nyp, nzp, nbands), dtype=np.float64)
+    for b_idx, chunk_lines in enumerate(band_chunks):
+        vals = np.fromstring(" ".join(chunk_lines), dtype=np.float64, sep=" ")
+        if vals.size != n_pts_gen:
+            raise Fermi3DError(
+                f"{file_path}: band {b_idx + 1} contains {vals.size} values, "
+                f"expected {nxp}*{nyp}*{nzp}={n_pts_gen}."
+            )
+        raw_energies[:, :, :, b_idx] = vals.reshape((nxp, nyp, nzp), order="C")
+
+    # Verify periodic boundary wrap on the general grid before trimming to [0, 1)^3.
+    wrap_err = max(
+        float(np.max(np.abs(raw_energies[0, :, :, :] - raw_energies[-1, :, :, :]))),
+        float(np.max(np.abs(raw_energies[:, 0, :, :] - raw_energies[:, -1, :, :]))),
+        float(np.max(np.abs(raw_energies[:, :, 0, :] - raw_energies[:, :, -1, :]))),
+    )
+    if wrap_err > 1e-3:
+        log.warning(
+            "%s: general grid boundaries differ by %.3e eV (expected periodic endpoints).",
+            file_path,
+            wrap_err,
+        )
+
+    nx, ny, nz = nxp - 1, nyp - 1, nzp - 1
+    energies = np.ascontiguousarray(raw_energies[:-1, :-1, :-1, :], dtype=np.float64)
+    k1_1d = np.linspace(0.0, 1.0, nx, endpoint=False, dtype=np.float64)
+    k2_1d = np.linspace(0.0, 1.0, ny, endpoint=False, dtype=np.float64)
+    k3_1d = np.linspace(0.0, 1.0, nz, endpoint=False, dtype=np.float64)
+
+    ef_known = fermi_energy is not None
+    ef = float(fermi_energy) if fermi_energy is not None else 0.0
+    if not ef_known:
+        log.warning("%s: no Fermi Energy found in BEGIN_INFO; defaulting to 0.0 eV.", file_path)
+
+    result = Fermi3DResult(
+        k1_1d=k1_1d,
+        k2_1d=k2_1d,
+        k3_1d=k3_1d,
+        energies=energies,
+        fermi_energy=ef,
+        fermi_energy_known=ef_known,
+        recip_vectors=recip_vectors,
+    )
+    log.info(
+        "Loaded .bxsf summary: %d bands on periodic %dx%dx%d grid (general %dx%dx%d), "
+        "E_F=%.6f eV [known=%s], E_range=[%.4f, %.4f] eV.",
+        nbands,
+        nx,
+        ny,
+        nz,
+        nxp,
+        nyp,
+        nzp,
+        ef,
+        ef_known,
+        float(np.min(energies)),
+        float(np.max(energies)),
+    )
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Calculator, Plotter, and Stateful Workflow
 # ---------------------------------------------------------------------------
@@ -1086,23 +1272,21 @@ class Fermi3DCalculator:
             logger=self.logger,
         )
 
-        # Reduce the periodic 3D grid via Symmetry (auto-detects TRS by default).
+        # Reduce the periodic 3D grid via Symmetry (auto-detects TRS + spglib crystal ops).
         sym = Symmetry(
             self.hr,
+            wout=self.wout,
             tr_symm=self.config.tr_symm,
+            use_sym=self.config.use_sym,
             verbosity=self.config.verbosity,
             logger=self.logger,
         )
-        apply_tr, fallback_reason = sym.can_reduce_for(
+        k_ibz_frac = sym.reduce_grid(
+            self.config.grid,
             need_weights=(wf_0based is not None),
             keep_eigenvectors=keep_eigenvectors,
-            spinors=self.hr.spinors,
             wf_indices_0based=wf_0based,
         )
-        if fallback_reason is not None:
-            self.logger.warning("%s", fallback_reason)
-
-        k_ibz_frac = sym.reduce_grid(self.config.grid, apply_tr=apply_tr)
         assert sym.k1_1d is not None and sym.k2_1d is not None and sym.k3_1d is not None
 
         ef, ef_known = resolve_fermi_energy(
@@ -1170,14 +1354,16 @@ class Fermi3DCalculator:
             )
 
         self.logger.info(
-            "Computed fermi3D: %dx%dx%d=%d k-points (%d IBZ, tr_symm=%s) x %d Wannier bands "
-            "(crossing_bands=%s, keep_eigenvectors=%s) in %.3f s [E_min=%.4f, E_max=%.4f eV].",
+            "Computed fermi3D: %dx%dx%d=%d k-points (%d IBZ, tr_symm=%s, crystal_sym=%s) "
+            "x %d Wannier bands (crossing_bands=%s, keep_eigenvectors=%s) in %.3f s "
+            "[E_min=%.4f, E_max=%.4f eV].",
             nx,
             ny,
             nz,
             n_k,
             sym.n_ibz,
             sym.active_tr,
+            sym.active_crystal_sym,
             self.hr.num_wann,
             [b + 1 for b in crossing],
             keep_eigenvectors,
@@ -1593,7 +1779,7 @@ class Fermi3DWorkflow:
         self.hr: HRData | None = hr
         self.result: Fermi3DResult | None = None
 
-        if self.hr is None:
+        if self.hr is None and self.config.input_bxsf_path is None:
             assert self.config.hr_path is not None
             spinors = (
                 self.config.spin_metadata.spinors
@@ -1615,7 +1801,8 @@ class Fermi3DWorkflow:
             )
 
         if (
-            self.config.wout is not None
+            self.hr is not None
+            and self.config.wout is not None
             and self.config.wout.num_wann is not None
             and self.config.wout.num_wann != self.hr.num_wann
         ):
@@ -1630,14 +1817,26 @@ class Fermi3DWorkflow:
         grid: tuple[int, int, int] | None = None,
         keep_eigenvectors: bool = False,
         tr_symm: bool | None = _UNSET,
+        use_sym: bool = _UNSET,
     ) -> Fermi3DResult:
-        """Diagonalize :math:`H(\\mathbf{k})` across the 3D periodic mesh (populates ``self.result``).
+        """Diagonalize :math:`H(\\mathbf{k})` across the 3D periodic mesh, or load ``input_bxsf_path``.
 
         Eigenvectors are not stored by default (``keep_eigenvectors=False``) to
-        avoid excessive memory consumption on 3D grids. By default
-        ``tr_symm=None`` auto-detects time-reversal symmetry from the
-        Hamiltonian and falls back to the full grid if absent.
+        avoid excessive memory consumption on 3D grids. When ``config.input_bxsf_path``
+        is set, populates ``self.result`` directly from the ``.bxsf`` file instead
+        of diagonalizing.
         """
+        if self.config.input_bxsf_path is not None:
+            self.result = read_bxsf(
+                self.config.input_bxsf_path,
+                verbosity=self.config.verbosity,
+                logger=self.logger,
+            )
+            if self.config.fermi_energy is not None:
+                self.result.fermi_energy = float(self.config.fermi_energy)
+                self.result.fermi_energy_known = True
+            return self.result
+
         if grid is not None:
             if len(grid) != 3:
                 raise Fermi3DError(
@@ -1646,6 +1845,8 @@ class Fermi3DWorkflow:
             self.config.grid = (int(grid[0]), int(grid[1]), int(grid[2]))
         if tr_symm is not _UNSET:
             self.config.tr_symm = tr_symm
+        if use_sym is not _UNSET:
+            self.config.use_sym = bool(use_sym)
 
         self.config.validate()
 
@@ -1701,9 +1902,16 @@ class Fermi3DWorkflow:
         poly: BZPolyhedron3D | None = None
         if use_bz:
             if self.result.bz_polyhedron is None:
-                cell = _extract_lattice_vectors(
-                    self.config.wout, purpose="3D 1st Brillouin zone (--bz) extraction"
-                )
+                if self.config.wout is not None and self.config.wout.lattice_vectors is not None:
+                    cell = _extract_lattice_vectors(
+                        self.config.wout, purpose="3D 1st Brillouin zone (--bz) extraction"
+                    )
+                elif self.result.recip_vectors is not None:
+                    cell = 2.0 * np.pi * np.linalg.inv(self.result.recip_vectors).T
+                else:
+                    cell = _extract_lattice_vectors(
+                        self.config.wout, purpose="3D 1st Brillouin zone (--bz) extraction"
+                    )
                 self.result.bz_polyhedron = compute_bz_polyhedron(cell)
             poly = self.result.bz_polyhedron
 
@@ -1789,11 +1997,14 @@ class Fermi3DWorkflow:
         eff_azim = self.config.azim if azim is None else float(azim)
         out_path = Path(savefig) if savefig is not None else None
 
-        assert self.hr is not None
         scalar_field: np.ndarray | None = None
 
         if use_velocity:
             if self.result.fermi_velocity is None:
+                if self.hr is None:
+                    raise Fermi3DError(
+                        "Cannot compute Fermi velocity without a tight-binding Hamiltonian (--hr)."
+                    )
                 if self.result.eigenvectors is None:
                     raise Fermi3DError(
                         "Eigenvectors were not kept during Fermi3DWorkflow.run(); "
@@ -1817,6 +2028,10 @@ class Fermi3DWorkflow:
                 self.result.fermi_velocity = vel_flat.reshape(nx, ny, nz, self.hr.num_wann)
             scalar_field = self.result.fermi_velocity
         elif wf_1based is not None:
+            if self.hr is None:
+                raise Fermi3DError(
+                    "Cannot compute Wannier orbital weights without a tight-binding Hamiltonian (--hr)."
+                )
             if wf_1based[-1] > self.hr.num_wann:
                 raise Fermi3DError(
                     f"Wannier function index {wf_1based[-1]} exceeds num_wann={self.hr.num_wann} "

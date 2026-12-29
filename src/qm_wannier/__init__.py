@@ -67,8 +67,31 @@ if TYPE_CHECKING:
         FermiSurfaceMesh,
         compute_bz_polyhedron,
         extract_isosurface_mesh,
+        read_bxsf,
         run_fermi3d_workflow,
         write_bxsf,
+    )
+    from qm_wannier.response import (
+        DEFAULT_LINDHARD_ETA,
+        DEFAULT_LINDHARD_SMEARING,
+        DEFAULT_NESTING_SMEARING,
+        DEFAULT_RESPONSE2D_QGRID,
+        KB_EV_PER_K,
+        Lindhard1DWorkflow,
+        Lindhard2DWorkflow,
+        Nesting1DWorkflow,
+        Nesting2DWorkflow,
+        Response1DConfig,
+        Response1DResult,
+        Response1DWorkflow,
+        Response2DConfig,
+        Response2DPlotter,
+        Response2DResult,
+        Response2DWorkflow,
+        ResponseError,
+        ResponseMode,
+        compute_lindhard_1d,
+        compute_nesting_1d,
     )
     from qm_wannier.io import (
         BOHR_TO_ANG,
@@ -105,10 +128,13 @@ if TYPE_CHECKING:
         write_workflow_script,
     )
     from qm_wannier.symmetry import (
+        DEFAULT_SYM_EIG_TOL,
+        DEFAULT_SYMPREC,
         DEFAULT_TR_BASIS_TOL,
         DEFAULT_TR_EIG_TOL,
         OP_IDENTITY,
         OP_TIME_REVERSAL,
+        CrystalSymmetryOp,
         Symmetry,
         SymmetryError,
         TRDetectionResult,
@@ -208,8 +234,32 @@ _FERMI3D_EXPORTS = {
     "FermiSurfaceMesh",
     "compute_bz_polyhedron",
     "extract_isosurface_mesh",
+    "read_bxsf",
     "run_fermi3d_workflow",
     "write_bxsf",
+}
+
+_RESPONSE_EXPORTS = {
+    "DEFAULT_LINDHARD_ETA",
+    "DEFAULT_LINDHARD_SMEARING",
+    "DEFAULT_NESTING_SMEARING",
+    "DEFAULT_RESPONSE2D_QGRID",
+    "KB_EV_PER_K",
+    "Lindhard1DWorkflow",
+    "Lindhard2DWorkflow",
+    "Nesting1DWorkflow",
+    "Nesting2DWorkflow",
+    "Response1DConfig",
+    "Response1DResult",
+    "Response1DWorkflow",
+    "Response2DConfig",
+    "Response2DPlotter",
+    "Response2DResult",
+    "Response2DWorkflow",
+    "ResponseError",
+    "ResponseMode",
+    "compute_lindhard_1d",
+    "compute_nesting_1d",
 }
 
 _CLI_EXPORTS = {
@@ -220,10 +270,13 @@ _CLI_EXPORTS = {
 }
 
 _SYMMETRY_EXPORTS = {
+    "DEFAULT_SYM_EIG_TOL",
+    "DEFAULT_SYMPREC",
     "DEFAULT_TR_BASIS_TOL",
     "DEFAULT_TR_EIG_TOL",
     "OP_IDENTITY",
     "OP_TIME_REVERSAL",
+    "CrystalSymmetryOp",
     "Symmetry",
     "SymmetryError",
     "TRDetectionResult",
@@ -235,6 +288,7 @@ __all__ = sorted(
     | _BANDS_EXPORTS
     | _FERMI2D_EXPORTS
     | _FERMI3D_EXPORTS
+    | _RESPONSE_EXPORTS
     | _CLI_EXPORTS
     | _SYMMETRY_EXPORTS
 )
@@ -257,6 +311,10 @@ def __getattr__(name: str) -> Any:
         from qm_wannier import fermi3d as _fermi3d
 
         return getattr(_fermi3d, name)
+    if name in _RESPONSE_EXPORTS:
+        from qm_wannier import response as _resp
+
+        return getattr(_resp, name)
     if name in _CLI_EXPORTS:
         from qm_wannier import cli as _cli
 

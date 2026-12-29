@@ -2377,10 +2377,19 @@ def _format_fermi_source_comment(
 
 
 def render_workflow_script(
-    command: Literal["bands", "fermi2D", "fermi3D"],
+    command: Literal[
+        "bands",
+        "fermi2D",
+        "fermi3D",
+        "nesting1D",
+        "lindhard1D",
+        "nesting2D",
+        "lindhard2D",
+    ],
     *,
     wout: str | Path | None = None,
-    hr_path: str | Path,
+    hr_path: str | Path | None = None,
+    input_bxsf_path: str | Path | None = None,
     fermi_input: float | str | Path | None = None,
     fermi_energy: float = 0.0,
     fermi_energy_known: bool = True,
@@ -2389,11 +2398,11 @@ def render_workflow_script(
     spin_order: SpinOrder | None = None,
     divide_by_degeneracy: bool = True,
     verbosity: int = 0,
-    # bands-specific options
+    # bands / response1D-specific options
     kpath: str | None = None,
     num_ticks: int = 50,
     energy_limits: tuple[float, float] = (-4.0, 4.0),
-    # fermi2D-specific options
+    # fermi2D / response2D-specific options
     fixed_axis: Literal["kx", "ky", "kz"] = "kz",
     fixed_value: float = 0.0,
     gamma_centered: bool = False,
@@ -2408,6 +2417,14 @@ def render_workflow_script(
     all_bands: bool = False,
     no_plot: bool = False,
     tr_symm: bool | None = None,
+    use_sym: bool = True,
+    # response1D / response2D-specific options
+    smearing: float = 0.05,
+    eta: float = 0.0,
+    energy_window: float | None = None,
+    y_limits: tuple[float, float] | None = None,
+    qgrid: tuple[int, int] = (51, 51),
+    vmax: float | None = None,
     # shared plotting options
     wf: Sequence[int] | None = None,
     colormap: str = "viridis",
@@ -2415,29 +2432,25 @@ def render_workflow_script(
     savefig: str | Path | None = None,
     repo_root: str | Path | None = None,
 ) -> str:
-    """Render a standalone, physicist-friendly Python script reproducing a CLI workflow.
-
-    Args:
-        command: ``"bands"``, ``"fermi2D"``, or ``"fermi3D"``.
-        wout: Path to ``.wout`` file (or ``None`` for automatic ``./`` search).
-        hr_path: Path to Wannier90 ``seedname_hr.dat``.
-        fermi_input: Original ``-f`` / ``--fermi`` input (float, ``OUTCAR``, ``.win``, or ``None``).
-        fermi_energy: Resolved numeric Fermi energy in **eV** written explicitly into ``plot()``.
-        fermi_energy_known: Whether ``fermi_energy`` was found in inputs (controls comment wording).
-        repo_root: Repository path embedded in the ``ModuleNotFoundError`` install hint.
-
-    Returns:
-        Complete Python source text ending with a newline.
-    """
-    if command not in ("bands", "fermi2D", "fermi3D"):
+    """Render a standalone, physicist-friendly Python script reproducing a CLI workflow."""
+    if command not in (
+        "bands",
+        "fermi2D",
+        "fermi3D",
+        "nesting1D",
+        "lindhard1D",
+        "nesting2D",
+        "lindhard2D",
+    ):
         raise QMWannierIOError(
-            "Auto-generated scripts are supported for 'bands', 'fermi2D', and 'fermi3D', "
-            f"got {command!r}."
+            "Auto-generated scripts are supported for 'bands', 'fermi2D', 'fermi3D', "
+            f"'nesting1D', 'lindhard1D', 'nesting2D', and 'lindhard2D', got {command!r}."
         )
 
     install_dir = Path(repo_root).resolve() if repo_root is not None else _default_repo_root()
     wout_lit = repr(str(wout)) if wout is not None else "None"
-    hr_lit = repr(str(hr_path))
+    hr_lit = f"Path({str(hr_path)!r})" if hr_path is not None else "None"
+    in_bxsf_lit = f"Path({str(input_bxsf_path)!r})" if input_bxsf_path is not None else "None"
     fermi_in_lit = _format_fermi_input_literal(fermi_input)
     fermi_comment = _format_fermi_source_comment(fermi_input, fermi_energy_known)
     wf_lit = repr([int(i) for i in wf]) if wf is not None else "None"
@@ -2473,7 +2486,7 @@ def render_workflow_script(
 config = BandPlotConfig(
     wout=wout,
     spin_metadata=spin_meta,
-    hr_path=Path({hr_lit}),
+    hr_path={hr_lit},
     fermi_energy=fermi_energy,
     divide_by_degeneracy={divide_by_degeneracy!r},  # Divide H(R) by Wigner-Seitz degeneracy g(R)
     verbosity={int(verbosity)!r},
@@ -2525,7 +2538,7 @@ fig, ax = wf.plot(
 config = Fermi2DConfig(
     wout=wout,
     spin_metadata=spin_meta,
-    hr_path=Path({hr_lit}),
+    hr_path={hr_lit},
     fermi_energy=fermi_energy,
     divide_by_degeneracy={divide_by_degeneracy!r},  # Divide H(R) by Wigner-Seitz degeneracy g(R)
     verbosity={int(verbosity)!r},
@@ -2555,7 +2568,7 @@ fig, ax = wf_f2d.plot(
     show=False,  # Defer displaying/saving so you can customize `fig` and `ax` below
 )
 """
-    else:
+    elif command == "fermi3D":
         import_symbols = (
             "        Fermi3DConfig,\n"
             "        Fermi3DWorkflow,\n"
@@ -2614,13 +2627,14 @@ fig, ax = wf_f3d.plot(
                 + "".join(f"# {line}\n" for line in plot_call.splitlines()[3:])
             )
 
-        workflow_block = f"""# 3. Configure the tight-binding Hamiltonian input
+        workflow_block = f"""# 3. Configure the tight-binding Hamiltonian or precomputed .bxsf input
 #    Note: Passing `wf_raw` or `fermi_velocity=True` here computes weights/velocities on the fly
 #    during `run()` without keeping full 3D eigenvectors in RAM.
 config = Fermi3DConfig(
     wout=wout,
     spin_metadata=spin_meta,
-    hr_path=Path({hr_lit}),
+    hr_path={hr_lit},
+    input_bxsf_path={in_bxsf_lit},
     fermi_energy=fermi_energy,
     wf_raw={wf_lit},
     fermi_velocity={bool(fermi_velocity)!r},
@@ -2628,16 +2642,172 @@ config = Fermi3DConfig(
     verbosity={int(verbosity)!r},
 )
 
-# 4. Set up the workflow and diagonalize H(k) on the 3D periodic reciprocal mesh
+# 4. Set up the workflow and diagonalize H(k) on the 3D periodic reciprocal mesh (or load .bxsf)
 #    (Heavy step: only re-run this if you change `grid`.)
 wf_f3d = Fermi3DWorkflow(config, logger=logger)
 wf_f3d.run(
     grid={grid3d_lit},  # 3D k-mesh resolution (nx, ny, nz)
     keep_eigenvectors=False,  # Keep False to save RAM on 3D grids; set True to re-project wf/velocity in plot()
     tr_symm={tr_symm!r},  # None = auto-detect time-reversal symmetry (2x speedup); True/False to override
+    use_sym={bool(use_sym)!r},  # True = apply easy crystal symmetries via spglib; False = disable crystal symmetries (--no-sym)
 )
 {bxsf_block}
 {plot_call}"""
+    elif command in ("nesting1D", "lindhard1D"):
+        is_nesting = command == "nesting1D"
+        mode_str = "nesting" if is_nesting else "lindhard"
+        wf_cls = "Nesting1DWorkflow" if is_nesting else "Lindhard1DWorkflow"
+        wf_var = "wf_nest" if is_nesting else "wf_lind"
+        import_symbols = (
+            "        Response1DConfig,\n"
+            f"        {wf_cls},\n"
+            "        configure_logging,\n"
+            "        load_calculation_inputs,\n"
+        )
+        qty_desc = (
+            "bare Fermi-surface nesting function xi(q)"
+            if is_nesting
+            else "bare static Lindhard polarizability chi_0(q)"
+        )
+        intro_comment = (
+            f"# This standalone Python script reproduces your 1D {qty_desc}\n"
+            "# using `qm_wannier` as a library. Because the 3D energy grid is cached on\n"
+            f"# `{wf_var}.fermi3d_result`, you can re-run `{wf_var}.run(qpath=..., smearing=..., fermi_energy=...)`\n"
+            "# repeatedly without re-diagonalizing the 3D Fermi surface.\n"
+        )
+        grid3d_lit = repr((int(grid3d[0]), int(grid3d[1]), int(grid3d[2])))
+        ylim_lit = (
+            repr((float(y_limits[0]), float(y_limits[1])))
+            if y_limits is not None
+            else "None"
+        )
+        default_fig_name = f"{command}.png"
+        example_tweaks = (
+            f'#   ax.set_title("Custom {command}", fontsize=14)\n'
+            "#   ax.set_ylim(0.0, None)\n"
+            "#   fig.set_size_inches(7.5, 4.8)\n"
+        )
+        extra_run_lines = (
+            ""
+            if is_nesting
+            else (
+                f"    eta={float(eta)!r},  # Optional Lorentzian broadening eta in eV (0.0 = exact static limit)\n"
+                f"    energy_window={energy_window!r},  # Optional +/- ewin (eV) band cutoff around E_F; None = all bands\n"
+            )
+        )
+        smear_comment = (
+            "Gaussian delta-function broadening sigma in eV"
+            if is_nesting
+            else "Fermi-Dirac thermal smearing k_B*T in eV (0.025 eV ~ 290 K)"
+        )
+        workflow_block = f"""# 3. Configure the 1D response calculation (--hr tight-binding or --in-bxsf precomputed grid)
+config = Response1DConfig(
+    mode={mode_str!r},
+    wout=wout,
+    spin_metadata=spin_meta,
+    hr_path={hr_lit},
+    input_bxsf_path={in_bxsf_lit},
+    fermi_energy=fermi_energy,
+    divide_by_degeneracy={divide_by_degeneracy!r},
+    verbosity={int(verbosity)!r},
+)
+
+# 4. Compute the 1D response along the high-symmetry q-path
+#    (The 3D Fermi surface is computed/loaded once and cached on `{wf_var}.fermi3d_result`.)
+{wf_var} = {wf_cls}(config, logger=logger)
+{wf_var}.run(
+    qpath={kpath!r},  # High-symmetry q-path; separate disconnected segments with spaces
+    num_ticks={int(num_ticks)!r},  # q-points along the reference leg
+    fermi_energy={float(fermi_energy)!r},  # {fermi_comment}
+    smearing={float(smearing)!r},  # {smear_comment}
+{extra_run_lines}    grid={grid3d_lit},  # 3D k-mesh used when computing from hr_path (ignored with input_bxsf_path)
+    tr_symm={tr_symm!r},  # None = auto-detect time-reversal symmetry; True/False to override
+    use_sym={bool(use_sym)!r},  # True = apply easy spglib crystal symmetries; False = --no-sym
+)
+
+# 5. Build the 1D response plot (reuses BandStructurePlotter; returns Matplotlib `fig, ax`)
+fig, ax = {wf_var}.plot(
+    y_limits={ylim_lit},  # Optional (ymin, ymax); None = auto-scaled
+    show=False,  # Defer displaying/saving so you can customize `fig` and `ax` below
+)
+"""
+    else:
+        is_nesting = command == "nesting2D"
+        mode_str = "nesting" if is_nesting else "lindhard"
+        wf_cls = "Nesting2DWorkflow" if is_nesting else "Lindhard2DWorkflow"
+        wf_var = "wf_nest2d" if is_nesting else "wf_lind2d"
+        import_symbols = (
+            "        Response2DConfig,\n"
+            f"        {wf_cls},\n"
+            "        configure_logging,\n"
+            "        load_calculation_inputs,\n"
+        )
+        qty_desc = (
+            "2D bare Fermi-surface nesting map xi(q)"
+            if is_nesting
+            else "2D bare static Lindhard polarizability map chi_0(q)"
+        )
+        intro_comment = (
+            f"# This standalone Python script reproduces your {qty_desc}\n"
+            "# using `qm_wannier` as a library. Both the 3D k-mesh (cached on\n"
+            f"# `{wf_var}.fermi3d_result`) and the 2D q-plane use symmetry reduction.\n"
+            f"# You can adjust `vmax` or `colormap` in `{wf_var}.plot(...)` without re-computing.\n"
+        )
+        grid3d_lit = repr((int(grid3d[0]), int(grid3d[1]), int(grid3d[2])))
+        qgrid_lit = repr((int(qgrid[0]), int(qgrid[1])))
+        vmax_lit = repr(float(vmax)) if vmax is not None else "None"
+        default_fig_name = f"{command}.png"
+        example_tweaks = (
+            f'#   ax.set_title("Custom {command}", fontsize=14)\n'
+            "#   fig.set_size_inches(6.8, 6.0)\n"
+        )
+        extra_run_lines = (
+            ""
+            if is_nesting
+            else (
+                f"    eta={float(eta)!r},  # Optional Lorentzian broadening eta in eV (0.0 = exact static limit)\n"
+                f"    energy_window={energy_window!r},  # Optional +/- ewin (eV) band cutoff around E_F; None = all bands\n"
+            )
+        )
+        smear_comment = (
+            "Gaussian delta-function broadening sigma in eV"
+            if is_nesting
+            else "Fermi-Dirac thermal smearing k_B*T in eV (0.025 eV ~ 290 K)"
+        )
+        workflow_block = f"""# 3. Configure the 2D response calculation (--hr tight-binding or --in-bxsf precomputed grid)
+config = Response2DConfig(
+    mode={mode_str!r},
+    wout=wout,
+    spin_metadata=spin_meta,
+    hr_path={hr_lit},
+    input_bxsf_path={in_bxsf_lit},
+    fermi_energy=fermi_energy,
+    divide_by_degeneracy={divide_by_degeneracy!r},
+    verbosity={int(verbosity)!r},
+)
+
+# 4. Compute the 2D response map on the selected q-plane (symmetry-reduced)
+{wf_var} = {wf_cls}(config, logger=logger)
+{wf_var}.run(
+    fixed_axis={fixed_axis!r},  # Plane normal axis: "kx" (qx), "ky" (qy), or "kz" (qz)
+    fixed_value={float(fixed_value)!r},  # Fractional coordinate along fixed_axis
+    gamma_centered={bool(gamma_centered)!r},  # True: [-0.5, 0.5]^2; False: [0, 1]^2
+    bz={bool(bz)!r},  # True: clip to exact 1st Brillouin zone (Ang^-1); False: fractional box
+    qgrid={qgrid_lit},  # 2D q-plane resolution (nqx, nqy)
+    grid={grid3d_lit},  # 3D k-mesh used with hr_path (ignored with input_bxsf_path)
+    fermi_energy={float(fermi_energy)!r},  # {fermi_comment}
+    smearing={float(smearing)!r},  # {smear_comment}
+{extra_run_lines}    tr_symm={tr_symm!r},  # Overall switch for TRS / q <-> -q inversion
+    use_sym={bool(use_sym)!r},  # Overall switch for crystal symmetries (--no-sym disables)
+)
+
+# 5. Build the 2D response heatmap (vmin is always 0.0; adjust `vmax` to suppress the Gamma peak)
+fig, ax = {wf_var}.plot(
+    colormap={str(colormap)!r},  # Any Matplotlib colormap (e.g. "viridis", "inferno", "plasma", "jet")
+    vmax={vmax_lit},  # Upper color limit (None = auto max; minimum is always 0.0)
+    show=False,  # Defer displaying/saving so you can customize `fig` and `ax` below
+)
+"""
 
     if command == "fermi3D" and no_plot:
         finalize_block = (
@@ -2698,11 +2868,20 @@ wout, fermi_energy, spin_meta = load_calculation_inputs(
 
 
 def write_workflow_script(
-    command: Literal["bands", "fermi2D", "fermi3D"],
+    command: Literal[
+        "bands",
+        "fermi2D",
+        "fermi3D",
+        "nesting1D",
+        "lindhard1D",
+        "nesting2D",
+        "lindhard2D",
+    ],
     *,
     directory: str | Path = ".",
     wout: str | Path | None = None,
-    hr_path: str | Path,
+    hr_path: str | Path | None = None,
+    input_bxsf_path: str | Path | None = None,
     fermi_input: float | str | Path | None = None,
     fermi_energy: float = 0.0,
     fermi_energy_known: bool = True,
@@ -2727,6 +2906,13 @@ def write_workflow_script(
     all_bands: bool = False,
     no_plot: bool = False,
     tr_symm: bool | None = None,
+    use_sym: bool = True,
+    smearing: float = 0.05,
+    eta: float = 0.0,
+    energy_window: float | None = None,
+    y_limits: tuple[float, float] | None = None,
+    qgrid: tuple[int, int] = (51, 51),
+    vmax: float | None = None,
     wf: Sequence[int] | None = None,
     colormap: str = "viridis",
     color_limits: tuple[float, float] | None = None,
@@ -2740,6 +2926,7 @@ def write_workflow_script(
         command,
         wout=wout,
         hr_path=hr_path,
+        input_bxsf_path=input_bxsf_path,
         fermi_input=fermi_input,
         fermi_energy=fermi_energy,
         fermi_energy_known=fermi_energy_known,
@@ -2764,6 +2951,13 @@ def write_workflow_script(
         all_bands=all_bands,
         no_plot=no_plot,
         tr_symm=tr_symm,
+        use_sym=use_sym,
+        smearing=smearing,
+        eta=eta,
+        energy_window=energy_window,
+        y_limits=y_limits,
+        qgrid=qgrid,
+        vmax=vmax,
         wf=wf,
         colormap=colormap,
         color_limits=color_limits,
