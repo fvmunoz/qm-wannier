@@ -2413,7 +2413,7 @@ def render_workflow_script(
     # fermi3D-specific options
     grid3d: tuple[int, int, int] = (31, 31, 31),
     refine: tuple[int, int, int] = (0, 0, 0),
-    shell_window: float = 0.15,
+    shell_window: float | None = None,
     elev: float = 30.0,
     azim: float = -60.0,
     bxsf_path: str | Path | None = None,
@@ -2467,6 +2467,7 @@ def render_workflow_script(
         else "None"
     )
 
+    shell_win_lit = repr(float(shell_window)) if shell_window is not None else "None"
     if command == "bands":
         import_symbols = (
             "        BandPlotConfig,\n"
@@ -2670,7 +2671,7 @@ wf_f3d = Fermi3DWorkflow(config, logger=logger)
 wf_f3d.run(
     grid={grid3d_lit},  # Coarse 3D k-mesh resolution (nx, ny, nz)
     refine={refine_lit},  # (0, 0, 0) = disabled; (N, N, N) with N >= 1 = sparse active-voxel refinement
-    shell_window={float(shell_window)!r},  # Energy half-window (eV) around E_F for active-voxel selection
+    shell_window={shell_win_lit},  # None = auto (curvature-aware); or float half-window (eV) around E_F
     keep_eigenvectors=False,  # Keep False to save RAM on 3D grids; set True to re-project wf/velocity in plot()
     tr_symm={tr_symm!r},  # None = auto-detect time-reversal symmetry (2x speedup); True/False to override
     use_sym={bool(use_sym)!r},  # True = apply easy crystal symmetries via spglib; False = disable crystal symmetries (--no-sym)
@@ -2720,7 +2721,7 @@ wf_f3d.run(
         extra_run_lines = (
             (
                 f"    refine={refine_lit},  # (0, 0, 0) = coarse grid; (N, N, N) with N >= 1 = sparse shell + 3D FFT\n"
-                f"    shell_window={float(shell_window)!r},  # Energy half-window (eV) around E_F for active voxels\n"
+                f"    shell_window={shell_win_lit},  # None = auto (4.5*sigma + curvature / 0 + curvature); or float in eV\n"
                 f"    weighting={weighting!r},  # 'gaussian' (broadened by smearing) or 'geometric' (exact sigma -> 0 MT)\n"
             )
             if is_nesting
@@ -2811,7 +2812,7 @@ fig, ax = {wf_var}.plot(
         extra_run_lines = (
             (
                 f"    refine={refine_lit},  # (0, 0, 0) = coarse grid; (N, N, N) with N >= 1 = sparse shell + 3D FFT\n"
-                f"    shell_window={float(shell_window)!r},  # Energy half-window (eV) around E_F for active voxels\n"
+                f"    shell_window={shell_win_lit},  # None = auto (4.5*sigma + curvature / 0 + curvature); or float in eV\n"
                 f"    weighting={weighting!r},  # 'gaussian' (broadened by smearing) or 'geometric' (exact sigma -> 0 MT)\n"
             )
             if is_nesting
@@ -2960,7 +2961,7 @@ def write_workflow_script(
     fermi_velocity: bool = False,
     grid3d: tuple[int, int, int] = (31, 31, 31),
     refine: tuple[int, int, int] = (0, 0, 0),
-    shell_window: float = 0.15,
+    shell_window: float | None = None,
     elev: float = 30.0,
     azim: float = -60.0,
     bxsf_path: str | Path | None = None,

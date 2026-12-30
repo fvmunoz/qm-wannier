@@ -110,6 +110,9 @@ DEFAULT_NESTING_WEIGHTING: NestingWeighting = "gaussian"
 DEFAULT_NESTING_SMEARING: float = 0.05
 """Default Gaussian broadening :math:`\\sigma` in **eV** for bare nesting :math:`\\xi(\\mathbf{q})`."""
 
+DEFAULT_GAUSSIAN_SHELL_SIGMAS: float = 4.5
+"""Auto ``shell_window`` multiplier in units of :math:`\\sigma` for Gaussian shell nesting (:math:`e^{-4.5^2/2} \\approx 4\\times 10^{-5}`)."""
+
 DEFAULT_LINDHARD_SMEARING: float = 0.025
 """Default Fermi-Dirac thermal smearing :math:`k_B T` in **eV** (~290 K) for :math:`\\chi_0(\\mathbf{q})`."""
 
@@ -862,7 +865,7 @@ class Response1DConfig:
     grid: tuple[int, int, int] = DEFAULT_FERMI3D_GRID
     grid_explicit: bool = False
     refine: tuple[int, int, int] | int = (0, 0, 0)
-    shell_window: float = DEFAULT_SHELL_WINDOW
+    shell_window: float | None = DEFAULT_SHELL_WINDOW
     weighting: NestingWeighting = DEFAULT_NESTING_WEIGHTING
     fermi_energy: float | None = None
     smearing: float | None = None
@@ -962,7 +965,7 @@ class Response1DConfig:
                 f"--refine {ref} (> 1) requires --hr (tight-binding Hamiltonian) to diagonalize active fine points."
             )
 
-        if self.shell_window < 0.0:
+        if self.shell_window is not None and self.shell_window < 0.0:
             raise ResponseError(
                 f"Invalid --shell-window ({self.shell_window} eV): must be >= 0.0."
             )
@@ -1241,12 +1244,18 @@ class Response1DWorkflow:
         else:
             eff_refine = req_refine
 
+        auto_target = (
+            DEFAULT_GAUSSIAN_SHELL_SIGMAS * self.config.effective_smearing
+            if self.config.weighting == "gaussian"
+            else 0.0
+        )
         desired_ref = (
             "refine",
             id(f3d),
             eff_refine,
             ef,
-            float(self.config.shell_window),
+            self.config.shell_window,
+            auto_target if self.config.shell_window is None else None,
             self.config.tr_symm,
             self.config.use_sym,
         )
@@ -1262,6 +1271,7 @@ class Response1DWorkflow:
                 spin_metadata=self.config.spin_metadata,
                 fermi_energy=ef,
                 shell_window=self.config.shell_window,
+                target_window=auto_target,
                 tr_symm=self.config.tr_symm,
                 use_sym=self.config.use_sym,
                 verbosity=self.config.verbosity,
@@ -1323,7 +1333,7 @@ class Response1DWorkflow:
         energy_window: float | None = _UNSET,
         grid: tuple[int, int, int] | None = None,
         refine: int | Sequence[int] | None = _UNSET,
-        shell_window: float | None = None,
+        shell_window: float | None = _UNSET,
         weighting: NestingWeighting | None = None,
         tr_symm: bool | None = _UNSET,
         use_sym: bool = _UNSET,
@@ -1348,8 +1358,8 @@ class Response1DWorkflow:
                 self.config.refine = _normalize_refine_spec(refine)
             except Fermi3DError as exc:
                 raise ResponseError(str(exc)) from exc
-        if shell_window is not None:
-            self.config.shell_window = float(shell_window)
+        if shell_window is not _UNSET:
+            self.config.shell_window = None if shell_window is None else float(shell_window)
         if weighting is not None:
             self.config.weighting = weighting
         if tr_symm is not _UNSET:
@@ -1647,7 +1657,7 @@ class Response2DConfig:
     grid: tuple[int, int, int] = DEFAULT_FERMI3D_GRID
     grid_explicit: bool = False
     refine: tuple[int, int, int] | int = (0, 0, 0)
-    shell_window: float = DEFAULT_SHELL_WINDOW
+    shell_window: float | None = DEFAULT_SHELL_WINDOW
     weighting: NestingWeighting = DEFAULT_NESTING_WEIGHTING
     fermi_energy: float | None = None
     smearing: float | None = None
@@ -1746,7 +1756,7 @@ class Response2DConfig:
                 f"--refine {ref} (> 1) requires --hr (tight-binding Hamiltonian) to diagonalize active fine points."
             )
 
-        if self.shell_window < 0.0:
+        if self.shell_window is not None and self.shell_window < 0.0:
             raise ResponseError(
                 f"Invalid --shell-window ({self.shell_window} eV): must be >= 0.0."
             )
@@ -2216,12 +2226,18 @@ class Response2DWorkflow:
         else:
             eff_refine = req_refine
 
+        auto_target = (
+            DEFAULT_GAUSSIAN_SHELL_SIGMAS * self.config.effective_smearing
+            if self.config.weighting == "gaussian"
+            else 0.0
+        )
         desired_ref = (
             "refine",
             id(f3d),
             eff_refine,
             ef,
-            float(self.config.shell_window),
+            self.config.shell_window,
+            auto_target if self.config.shell_window is None else None,
             self.config.tr_symm,
             self.config.use_sym,
         )
@@ -2237,6 +2253,7 @@ class Response2DWorkflow:
                 spin_metadata=self.config.spin_metadata,
                 fermi_energy=ef,
                 shell_window=self.config.shell_window,
+                target_window=auto_target,
                 tr_symm=self.config.tr_symm,
                 use_sym=self.config.use_sym,
                 verbosity=self.config.verbosity,
@@ -2313,7 +2330,7 @@ class Response2DWorkflow:
         energy_window: float | None = _UNSET,
         grid: tuple[int, int, int] | None = None,
         refine: int | Sequence[int] | None = _UNSET,
-        shell_window: float | None = None,
+        shell_window: float | None = _UNSET,
         weighting: NestingWeighting | None = None,
         tr_symm: bool | None = _UNSET,
         use_sym: bool = _UNSET,
@@ -2344,8 +2361,8 @@ class Response2DWorkflow:
                 self.config.refine = _normalize_refine_spec(refine)
             except Fermi3DError as exc:
                 raise ResponseError(str(exc)) from exc
-        if shell_window is not None:
-            self.config.shell_window = float(shell_window)
+        if shell_window is not _UNSET:
+            self.config.shell_window = None if shell_window is None else float(shell_window)
         if weighting is not None:
             self.config.weighting = weighting
         if tr_symm is not _UNSET:

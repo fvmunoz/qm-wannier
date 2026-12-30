@@ -100,7 +100,7 @@ class ParsedCLIArgs:
     grid3d: tuple[int, int, int] = DEFAULT_FERMI3D_GRID
     grid3d_explicit: bool = False
     refine: tuple[int, int, int] = (0, 0, 0)
-    shell_window: float = DEFAULT_SHELL_WINDOW
+    shell_window: float | None = DEFAULT_SHELL_WINDOW
     elev: float | None = None
     azim: float | None = None
     bxsf: Path | None = None
@@ -470,8 +470,9 @@ def _add_fermi3d_subparser(subparsers: argparse._SubParsersAction) -> None:
         default=DEFAULT_SHELL_WINDOW,
         dest="shell_window",
         help=(
-            f"Energy half-window in eV around E_F used to select active coarse voxels when "
-            f"--refine >= 1 (default: {DEFAULT_SHELL_WINDOW} eV)."
+            "Energy half-window in eV around E_F used to select active coarse voxels when "
+            "--refine >= 1 (default: auto = strictly crossing voxels + local coarse-grid "
+            "band-curvature margin; specify a float to override explicitly)."
         ),
     )
     fermi3d_parser.add_argument(
@@ -661,8 +662,9 @@ def _add_response1d_subparser(
             default=DEFAULT_SHELL_WINDOW,
             dest="shell_window",
             help=(
-                f"Energy half-window in eV around E_F used to select active coarse voxels when "
-                f"--refine >= 1 (default: {DEFAULT_SHELL_WINDOW} eV)."
+                "Energy half-window in eV around E_F used to select active coarse voxels when "
+                "--refine >= 1 (default: auto = 4.5*sigma + local curvature for gaussian, or "
+                "0 + local curvature for geometric; specify a float to override explicitly)."
             ),
         )
         parser.add_argument(
@@ -895,8 +897,9 @@ def _add_response2d_subparser(
             default=DEFAULT_SHELL_WINDOW,
             dest="shell_window",
             help=(
-                f"Energy half-window in eV around E_F used to select active coarse voxels when "
-                f"--refine >= 1 (default: {DEFAULT_SHELL_WINDOW} eV)."
+                "Energy half-window in eV around E_F used to select active coarse voxels when "
+                "--refine >= 1 (default: auto = 4.5*sigma + local curvature for gaussian, or "
+                "0 + local curvature for geometric; specify a float to override explicitly)."
             ),
         )
         parser.add_argument(
@@ -1259,7 +1262,7 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
             grid3d=grid3d,
             grid3d_explicit=grid3d_explicit,
             refine=refine_3d,
-            shell_window=float(ns.shell_window),
+            shell_window=None if ns.shell_window is None else float(ns.shell_window),
             gamma_centered=bool(ns.gamma),
             bz=bool(ns.bz),
             fermi_raw=ns.fermi_energy,
@@ -1337,7 +1340,11 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
             grid3d=grid3d,
             grid3d_explicit=grid3d_explicit,
             refine=refine_1d,
-            shell_window=float(getattr(ns, "shell_window", DEFAULT_SHELL_WINDOW)),
+            shell_window=(
+                None
+                if getattr(ns, "shell_window", None) is None
+                else float(ns.shell_window)
+            ),
             weighting=getattr(ns, "weighting", DEFAULT_NESTING_WEIGHTING),
             fermi_raw=ns.fermi_energy,
             smearing=smearing,
@@ -1427,7 +1434,11 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
             grid3d=grid3d,
             grid3d_explicit=grid3d_explicit,
             refine=refine_2d,
-            shell_window=float(getattr(ns, "shell_window", DEFAULT_SHELL_WINDOW)),
+            shell_window=(
+                None
+                if getattr(ns, "shell_window", None) is None
+                else float(ns.shell_window)
+            ),
             weighting=getattr(ns, "weighting", DEFAULT_NESTING_WEIGHTING),
             fermi_raw=ns.fermi_energy,
             smearing=smearing,

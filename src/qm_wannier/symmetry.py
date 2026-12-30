@@ -1228,12 +1228,28 @@ class Symmetry:
     def _quantize_periodic_points(
         pts_frac: np.ndarray,
         *,
-        scale: int = 10_000_000,
+        scale: int = 1_920_000,
     ) -> np.ndarray:
         """Map fractional coordinates into canonical integer keys in ``[0, scale)^3`` mod 1."""
         wrapped = np.mod(pts_frac, 1.0)
         q = np.rint(wrapped * float(scale)).astype(np.int64) % scale
         return q
+
+    @classmethod
+    def _pack_periodic_keys(
+        cls,
+        pts_frac: np.ndarray,
+        *,
+        scale: int = 1_920_000,
+    ) -> np.ndarray:
+        """Pack quantized periodic fractional coordinates into 1D ``int64`` keys.
+
+        With ``scale = 1_920_000 = 2^11 * 3 * 5^4``, ``scale**3 = 7.08e18 < 2^63 - 1``
+        (zero ``int64`` overflow) while keeping exact integer representation for
+        common grid sizes (powers of 2 up to 2048, multiples of 3, 5, 10, 25, 100, etc.).
+        """
+        q = cls._quantize_periodic_points(pts_frac, scale=scale)
+        return (q[:, 0] * scale + q[:, 1]) * scale + q[:, 2]
 
     def _build_point_ops(
         self,
@@ -1310,13 +1326,15 @@ class Symmetry:
         always_even_inversion: bool = False,
         apply_tr: bool | None = None,
         apply_sym: bool | None = None,
+        grid: tuple[int, int, int] | None = None,
     ) -> np.ndarray:
-        """Reduce an arbitrary array of fractional wavevectors (e.g., 2D ``q``-plane) to irreducible points.
+        """Reduce an arbitrary array of fractional wavevectors (e.g., 2D ``q``-plane or shell points) to irreducible points.
 
-        Works seamlessly for both fractional boxes (``[0, 1]^2``, ``[-0.5, 0.5]^2``)
-        and Cartesian ``--bz`` planes by matching transformed coordinates
-        :math:`M \\mathbf{q} \\pmod{1}` among the active points. Also deduplicates
-        periodic boundary copies (e.g. ``q=0`` and ``q=1``).
+        Fully vectorized in NumPy using closed-group orbit minimization
+        (``np.searchsorted`` on sorted packed ``int64`` keys). Works seamlessly for
+        both fractional boxes (``[0, 1]^2``, ``[-0.5, 0.5]^2``), Cartesian ``--bz``
+        planes, and sparse subsets of regular periodic 3D meshes (pass ``grid``
+        for exact integer-arithmetic grid keys with zero quantization rounding).
 
         Args:
             q_frac: Fractional coordinates of shape ``(*spatial_shape, 3)``.
@@ -1326,6 +1344,11 @@ class Symmetry:
                 and :math:`\\chi_0(\\mathbf{q})` which satisfy ``f(-q) == f(q)`` even
                 without Hamiltonian TRS), applies :math:`\\mathbf{q} \\leftrightarrow -\\mathbf{q}`
                 whenever ``tr_symm`` was not explicitly disabled (``tr_symm=False``).
+            apply_tr: Optional explicit override for inversion / time-reversal reduction.
+            apply_sym: Optional explicit override for crystal symmetry reduction.
+            grid: Optional periodic integer mesh shape ``(nx, ny, nz)`` when ``q_frac``
+                points are known to lie on that uniform mesh (enables exact integer
+                arithmetic and skips sorting when keys are already strictly increasing).
 
         Returns:
             Array ``q_ibz_frac`` of shape ``(N_ibz, 3)`` of unique irreducible wavevectors.
@@ -1374,52 +1397,100 @@ class Symmetry:
         q_act = q_flat[active_idx]
         ops = self._build_point_ops(eff_inv=eff_inv, eff_sym=eff_sym)
 
-        # Quantize periodic coordinates mod 1 and map each unique key to its canonical index.
-        keys_arr = self._quantize_periodic_points(q_act)
-        key_to_first: dict[tuple[int, int, int], int] = {}
-        parent = np.arange(n_act, dtype=np.int64)
+        # Choose exact integer grid keys when `grid` is provided and all points lie on it;
+        # otherwise use packed int64 quantized periodic keys.
+        use_int_grid = False
+        ijk_act: np.ndarray | None = None
+        n_vec: np.ndarray | None = None
+        if grid is not None:
+            fnx, fny, fnz = int(grid[0]), int(grid[1]), int(grid[2])
+            if fnx >= 1 and fny >= 1 and fnz >= 1:
+                n_vec = np.array([fnx, fny, fnz], dtype=np.int64)
+                scaled = q_act * n_vec.astype(np.float64)
+                rounded = np.rint(scaled)
+                if np.all(np.abs(scaled - rounded) < 1e-6):
+                    ijk_act = rounded.astype(np.int64) % n_vec
+                    keys = (ijk_act[:, 0] * fny + ijk_act[:, 1]) * fnz + ijk_act[:, 2]
+                    use_int_grid = True
 
-        def _find(x: int) -> int:
-            while parent[x] != x:
-                parent[x] = parent[parent[x]]
-                x = int(parent[x])
-            return x
+        if not use_int_grid:
+            keys = self._pack_periodic_keys(q_act)
 
-        def _union(a: int, b: int) -> None:
-            ra, rb = _find(a), _find(b)
-            if ra < rb:
-                parent[rb] = ra
-            elif rb < ra:
-                parent[ra] = rb
+        # Fast path when keys are already strictly sorted & unique (e.g. Fermi3DShell active_point_indices).
+        if n_act <= 1 or bool(np.all(keys[1:] > keys[:-1])):
+            uniq_keys = keys
+            q_uniq = q_act
+            ijk_uniq = ijk_act
+            act_to_uniq: np.ndarray | None = None
+        else:
+            uniq_keys, first_idx, act_to_uniq = np.unique(
+                keys, return_index=True, return_inverse=True
+            )
+            q_uniq = q_act[first_idx]
+            ijk_uniq = ijk_act[first_idx] if ijk_act is not None else None
 
-        for i in range(n_act):
-            k = (int(keys_arr[i, 0]), int(keys_arr[i, 1]), int(keys_arr[i, 2]))
-            first = key_to_first.get(k)
-            if first is None:
-                key_to_first[k] = i
-            else:
-                _union(first, i)
-
+        u_count = int(uniq_keys.size)
+        # Because `ops` is a closed finite group, the equivalence class of every u in S is
+        # {g(u) mod 1 : g in ops} intersect S; its minimum index in 0..u_count-1 is canonical
+        # without requiring union-find.
+        idx_arange = np.arange(u_count, dtype=np.int64)
+        canon = idx_arange.copy()
         used_labels: list[str] = []
-        for op in ops[1:]:
-            img_keys = self._quantize_periodic_points(q_act @ op.recip_matrix.T)
-            matched_any = False
-            for i in range(n_act):
-                k = (int(img_keys[i, 0]), int(img_keys[i, 1]), int(img_keys[i, 2]))
-                j = key_to_first.get(k)
-                if j is not None:
-                    if j != i:
-                        matched_any = True
-                    _union(i, j)
-            if matched_any:
-                used_labels.append(op.label)
 
-        reps = np.array([_find(i) for i in range(n_act)], dtype=np.int64)
-        unique_reps, active_to_ibz = np.unique(reps, return_inverse=True)
+        for op in ops[1:]:
+            if use_int_grid:
+                assert ijk_uniq is not None and n_vec is not None and grid is not None
+                fnx, fny, fnz = int(grid[0]), int(grid[1]), int(grid[2])
+                if self._is_grid_compatible(op.recip_matrix, (fnx, fny, fnz)):
+                    img_ijk = (ijk_uniq @ op.recip_matrix.T) % n_vec
+                    img_keys = (img_ijk[:, 0] * fny + img_ijk[:, 1]) * fnz + img_ijk[:, 2]
+                    pos = np.searchsorted(uniq_keys, img_keys)
+                    in_bounds = pos < u_count
+                    safe_pos = np.where(in_bounds, pos, 0)
+                    matched = in_bounds & (uniq_keys[safe_pos] == img_keys)
+                    if np.any(matched):
+                        if np.any(safe_pos[matched] != idx_arange[matched]):
+                            used_labels.append(op.label)
+                        np.minimum(canon, np.where(matched, safe_pos, u_count), out=canon)
+                else:
+                    # Anisotropic grid: only points whose transformed coordinates land on the grid can match.
+                    img_scaled = (q_uniq @ op.recip_matrix.T) * n_vec.astype(np.float64)
+                    img_round = np.rint(img_scaled)
+                    on_grid = np.all(np.abs(img_scaled - img_round) < 1e-6, axis=1)
+                    if np.any(on_grid):
+                        src_idx = np.flatnonzero(on_grid)
+                        img_ijk_sub = img_round[src_idx].astype(np.int64) % n_vec
+                        img_keys_sub = (
+                            (img_ijk_sub[:, 0] * fny + img_ijk_sub[:, 1]) * fnz
+                            + img_ijk_sub[:, 2]
+                        )
+                        pos = np.searchsorted(uniq_keys, img_keys_sub)
+                        in_bounds = pos < u_count
+                        safe_pos = np.where(in_bounds, pos, 0)
+                        matched = in_bounds & (uniq_keys[safe_pos] == img_keys_sub)
+                        if np.any(matched):
+                            m_src = src_idx[matched]
+                            m_dst = safe_pos[matched]
+                            if np.any(m_dst != m_src):
+                                used_labels.append(op.label)
+                            np.minimum(canon[m_src], m_dst, out=canon[m_src])
+            else:
+                img_keys = self._pack_periodic_keys(q_uniq @ op.recip_matrix.T)
+                pos = np.searchsorted(uniq_keys, img_keys)
+                in_bounds = pos < u_count
+                safe_pos = np.where(in_bounds, pos, 0)
+                matched = in_bounds & (uniq_keys[safe_pos] == img_keys)
+                if np.any(matched):
+                    if np.any(safe_pos[matched] != idx_arange[matched]):
+                        used_labels.append(op.label)
+                    np.minimum(canon, np.where(matched, safe_pos, u_count), out=canon)
+
+        unique_reps, uniq_to_ibz = np.unique(canon, return_inverse=True)
+        active_to_ibz = uniq_to_ibz if act_to_uniq is None else uniq_to_ibz[act_to_uniq]
 
         self._pt_active_to_ibz = active_to_ibz.astype(np.int64, copy=False)
         self._pt_n_ibz = int(unique_reps.size)
-        q_ibz = np.ascontiguousarray(q_act[unique_reps], dtype=np.float64)
+        q_ibz = np.ascontiguousarray(q_uniq[unique_reps], dtype=np.float64)
 
         self.logger.info(
             "Symmetry reduced q-point set: %d total (%d active) -> %d irreducible q-points "

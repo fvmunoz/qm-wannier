@@ -68,8 +68,8 @@ DEFAULT_ELEV: float = 30.0
 DEFAULT_AZIM: float = -60.0
 """Default 3D Matplotlib azimuth angle (degrees) for ``Axes3D.view_init``."""
 
-DEFAULT_SHELL_WINDOW: float = 0.15
-"""Default energy shell half-window (in **eV**) around :math:`E_F` for ``--refine``."""
+DEFAULT_SHELL_WINDOW: float | None = None
+"""Default energy shell half-window (``None`` = automatic data-driven curvature-aware window)."""
 
 DEFAULT_SHELL_FERMI_TOL: float = 1e-4
 """Default Fermi-energy consistency tolerance (in **eV**) when loading a ``.npz`` shell."""
@@ -186,7 +186,7 @@ class Fermi3DConfig:
     grid: tuple[int, int, int] = DEFAULT_FERMI3D_GRID
     grid_explicit: bool = False
     refine: tuple[int, int, int] | int = (0, 0, 0)
-    shell_window: float = DEFAULT_SHELL_WINDOW
+    shell_window: float | None = DEFAULT_SHELL_WINDOW
     gamma_centered: bool = False
     bz: bool = False
     fermi_energy: float | None = None
@@ -246,7 +246,7 @@ class Fermi3DConfig:
             )
 
         self.refine = _normalize_refine_spec(self.refine)
-        if self.shell_window < 0.0:
+        if self.shell_window is not None and self.shell_window < 0.0:
             raise Fermi3DError(
                 f"Invalid --shell-window ({self.shell_window} eV): must be >= 0.0."
             )
@@ -458,6 +458,171 @@ class Fermi3DShell:
             for i in range(self.band_indices.size)
             if b_min[i] <= 0.0 <= b_max[i]
         ]
+
+    def trim(
+        self,
+        window: float | None = None,
+        *,
+        fermi_energy: float | None = None,
+        include_curvature: bool = False,
+    ) -> Fermi3DShell:
+        """Return a new trimmed :class:`Fermi3DShell` keeping only voxels near ``fermi_energy``.
+
+        A stored fine voxel is retained if any band satisfies
+        ``c_min <= E_F + pad`` and ``c_max >= E_F - pad`` across its 8 corners,
+        where ``pad = eff_win`` (or ``eff_win + sparse_curv`` when ``include_curvature=True``).
+        Unused fine k-points and inactive bands are pruned cleanly without mutating ``self``.
+
+        Args:
+            window: Energy half-window in **eV** around ``fermi_energy``. Defaults to
+                ``self.shell_window`` when ``None``. Pass ``0.0`` to keep strictly
+                Fermi-crossing fine voxels only.
+            fermi_energy: Optional Fermi energy override in **eV** (defaults to ``self.fermi_energy``).
+            include_curvature: If ``True``, adds the sparse discrete second-difference
+                curvature sag bound :math:`\\frac{1}{8}\\sum_\\alpha |\\Delta^2_\\alpha E|`
+                (used between stages of cascaded refinement).
+
+        Returns:
+            A new :class:`Fermi3DShell` containing only the retained voxels, points, and bands.
+        """
+        eff_win = self.shell_window if window is None else float(window)
+        if eff_win < 0.0:
+            raise Fermi3DError(f"trim window must be >= 0.0 eV, got {eff_win}.")
+        ef = self.fermi_energy if fermi_energy is None else float(fermi_energy)
+
+        if self.n_voxels_active == 0 or self.n_points_active == 0 or self.energies.shape[1] == 0:
+            return Fermi3DShell(
+                coarse_grid=self.coarse_grid,
+                refine=self.refine,
+                fine_grid=self.fine_grid,
+                fermi_energy=ef,
+                shell_window=eff_win,
+                band_indices=self.band_indices.copy(),
+                num_wann=self.num_wann,
+                active_voxels=self.active_voxels.copy(),
+                active_point_indices=self.active_point_indices.copy(),
+                energies=self.energies.copy(),
+                weights=None if self.weights is None else self.weights.copy(),
+                wf_indices_0based=self.wf_indices_0based,
+                fermi_velocity=(
+                    None if self.fermi_velocity is None else self.fermi_velocity.copy()
+                ),
+                lattice_vectors=self.lattice_vectors,
+                recip_vectors=self.recip_vectors,
+                atom_symbols=self.atom_symbols,
+                atom_frac_coords=self.atom_frac_coords,
+                spinors=self.spinors,
+                source_hr=self.source_hr,
+                source_wout=self.source_wout,
+                bz_polyhedron=self.bz_polyhedron,
+            )
+
+        fnx, fny, fnz = self.fine_grid
+        vox = self.active_voxels
+        cx = vox[:, 0 : 1] + _CUBE_CORNER_OFFSETS[np.newaxis, :, 0]
+        cy = vox[:, 1 : 2] + _CUBE_CORNER_OFFSETS[np.newaxis, :, 1]
+        cz = vox[:, 2 : 3] + _CUBE_CORNER_OFFSETS[np.newaxis, :, 2]
+        corner_flat = ((cx % fnx) * fny + (cy % fny)) * fnz + (cz % fnz)  # (N_vox, 8)
+
+        pos = np.searchsorted(self.active_point_indices, corner_flat)
+        if np.any(pos >= self.n_points_active) or not np.array_equal(
+            self.active_point_indices[pos], corner_flat
+        ):
+            raise Fermi3DError(
+                "Corrupted Fermi3DShell: one or more active voxel corners are missing "
+                "from active_point_indices."
+            )
+
+        corners_e = self.energies[pos]  # (N_vox, 8, N_bands)
+        c_min = np.min(corners_e, axis=1)  # (N_vox, N_bands)
+        c_max = np.max(corners_e, axis=1)  # (N_vox, N_bands)
+
+        if include_curvature:
+            pad: np.ndarray | float = eff_win + _sparse_curvature_margin(self, corner_pos=pos)
+        else:
+            pad = eff_win
+
+        active_vb = (c_min <= ef + pad) & (c_max >= ef - pad)
+        keep_vox = np.any(active_vb, axis=1)
+        keep_band = np.any(active_vb, axis=0)
+
+        new_band_indices = np.ascontiguousarray(self.band_indices[keep_band], dtype=np.int64)
+        if not np.any(keep_vox) or new_band_indices.size == 0:
+            return Fermi3DShell(
+                coarse_grid=self.coarse_grid,
+                refine=self.refine,
+                fine_grid=self.fine_grid,
+                fermi_energy=ef,
+                shell_window=eff_win,
+                band_indices=new_band_indices,
+                num_wann=self.num_wann,
+                active_voxels=np.empty((0, 3), dtype=np.int64),
+                active_point_indices=np.empty((0,), dtype=np.int64),
+                energies=np.empty((0, new_band_indices.size), dtype=np.float64),
+                weights=(
+                    np.empty((0, new_band_indices.size), dtype=np.float64)
+                    if self.weights is not None
+                    else None
+                ),
+                wf_indices_0based=self.wf_indices_0based,
+                fermi_velocity=(
+                    np.empty((0, new_band_indices.size), dtype=np.float64)
+                    if self.fermi_velocity is not None
+                    else None
+                ),
+                lattice_vectors=self.lattice_vectors,
+                recip_vectors=self.recip_vectors,
+                atom_symbols=self.atom_symbols,
+                atom_frac_coords=self.atom_frac_coords,
+                spinors=self.spinors,
+                source_hr=self.source_hr,
+                source_wout=self.source_wout,
+                bz_polyhedron=self.bz_polyhedron,
+            )
+
+        new_voxels = np.ascontiguousarray(vox[keep_vox], dtype=np.int64)
+        new_point_indices = np.unique(corner_flat[keep_vox].ravel()).astype(np.int64)
+        old_pt_pos = np.searchsorted(self.active_point_indices, new_point_indices)
+
+        new_energies = np.ascontiguousarray(
+            self.energies[old_pt_pos][:, keep_band], dtype=np.float64
+        )
+        new_weights = (
+            np.ascontiguousarray(self.weights[old_pt_pos][:, keep_band], dtype=np.float64)
+            if self.weights is not None
+            else None
+        )
+        new_vel = (
+            np.ascontiguousarray(
+                self.fermi_velocity[old_pt_pos][:, keep_band], dtype=np.float64
+            )
+            if self.fermi_velocity is not None
+            else None
+        )
+
+        return Fermi3DShell(
+            coarse_grid=self.coarse_grid,
+            refine=self.refine,
+            fine_grid=self.fine_grid,
+            fermi_energy=ef,
+            shell_window=eff_win,
+            band_indices=new_band_indices,
+            num_wann=self.num_wann,
+            active_voxels=new_voxels,
+            active_point_indices=new_point_indices,
+            energies=new_energies,
+            weights=new_weights,
+            wf_indices_0based=self.wf_indices_0based,
+            fermi_velocity=new_vel,
+            lattice_vectors=self.lattice_vectors,
+            recip_vectors=self.recip_vectors,
+            atom_symbols=self.atom_symbols,
+            atom_frac_coords=self.atom_frac_coords,
+            spinors=self.spinors,
+            source_hr=self.source_hr,
+            source_wout=self.source_wout,
+            bz_polyhedron=self.bz_polyhedron,
+        )
 
 
 @dataclass
@@ -1674,6 +1839,228 @@ def validate_bxsf_consistency(
 # ---------------------------------------------------------------------------
 
 
+def _coarse_curvature_margin(energies: np.ndarray) -> np.ndarray:
+    """Estimate per-voxel band-curvature sag bound :math:`\\frac{1}{8}\\sum_\\alpha |\\Delta^2_\\alpha E|` (eV).
+
+    For a quadratic dispersion sampled on a periodic grid, the maximum interior
+    deviation below/above linear interpolation across a voxel is bounded by
+    :math:`\\frac{1}{8} \\sum_\\alpha h_\\alpha^2 |E_{\\alpha\\alpha}''|`.
+    This vanishes for steep linear bands (avoiding wasted voxels) while peaking
+    right at shallow pocket extrema and sharp avoided crossings.
+    """
+    nx, ny, nz, nb = energies.shape
+    curv_pt = np.zeros((nx, ny, nz, nb), dtype=np.float64)
+    if nx >= 3:
+        d2x = np.abs(
+            np.roll(energies, -1, axis=0) - 2.0 * energies + np.roll(energies, 1, axis=0)
+        )
+        curv_pt += d2x
+    if ny >= 3:
+        d2y = np.abs(
+            np.roll(energies, -1, axis=1) - 2.0 * energies + np.roll(energies, 1, axis=1)
+        )
+        curv_pt += d2y
+    if nz >= 3:
+        d2z = np.abs(
+            np.roll(energies, -1, axis=2) - 2.0 * energies + np.roll(energies, 1, axis=2)
+        )
+        curv_pt += d2z
+    curv_pt *= 0.125
+
+    c_pad = _pad_periodic_3d(curv_pt)
+    curv_vox = np.zeros((nx, ny, nz, nb), dtype=np.float64)
+    for dx, dy, dz in _CUBE_CORNER_OFFSETS:
+        np.maximum(curv_vox, c_pad[dx : dx + nx, dy : dy + ny, dz : dz + nz, :], out=curv_vox)
+    return curv_vox
+
+
+def _sparse_curvature_margin(
+    shell: Fermi3DShell,
+    *,
+    corner_pos: np.ndarray | None = None,
+) -> np.ndarray:
+    """Compute per-voxel discrete curvature sag bound :math:`\\frac{1}{8}\\sum_\\alpha |\\Delta^2_\\alpha E|` on a sparse shell.
+
+    Evaluates centered axial second differences at every active point whose ``±1``
+    periodic neighbors along that axis are also present in ``shell.active_point_indices``
+    (zero at outer boundary points where a neighbor is absent), then takes the max
+    over each active voxel's 8 corners. Returns array of shape ``(N_vox, N_bands)``.
+    """
+    n_vox = shell.n_voxels_active
+    n_pts = shell.n_points_active
+    nb = int(shell.energies.shape[1])
+    if n_vox == 0 or n_pts == 0 or nb == 0:
+        return np.zeros((n_vox, nb), dtype=np.float64)
+
+    fnx, fny, fnz = shell.fine_grid
+    pts = shell.active_point_indices
+    iz = pts % fnz
+    rem = pts // fnz
+    iy = rem % fny
+    ix = rem // fny
+
+    curv_pt = np.zeros((n_pts, nb), dtype=np.float64)
+
+    def _accum_axis(plus_flat: np.ndarray, minus_flat: np.ndarray) -> None:
+        pos_p = np.searchsorted(pts, plus_flat)
+        in_p = pos_p < n_pts
+        safe_p = np.where(in_p, pos_p, 0)
+        ok_p = in_p & (pts[safe_p] == plus_flat)
+
+        pos_m = np.searchsorted(pts, minus_flat)
+        in_m = pos_m < n_pts
+        safe_m = np.where(in_m, pos_m, 0)
+        ok_m = in_m & (pts[safe_m] == minus_flat)
+
+        both = ok_p & ok_m
+        if np.any(both):
+            idx = np.flatnonzero(both)
+            curv_pt[idx] += np.abs(
+                shell.energies[safe_p[idx]]
+                - 2.0 * shell.energies[idx]
+                + shell.energies[safe_m[idx]]
+            )
+
+    if fnx >= 3:
+        _accum_axis(
+            (((ix + 1) % fnx) * fny + iy) * fnz + iz,
+            (((ix - 1) % fnx) * fny + iy) * fnz + iz,
+        )
+    if fny >= 3:
+        _accum_axis(
+            (ix * fny + ((iy + 1) % fny)) * fnz + iz,
+            (ix * fny + ((iy - 1) % fny)) * fnz + iz,
+        )
+    if fnz >= 3:
+        _accum_axis(
+            (ix * fny + iy) * fnz + ((iz + 1) % fnz),
+            (ix * fny + iy) * fnz + ((iz - 1) % fnz),
+        )
+    curv_pt *= 0.125
+
+    if corner_pos is None:
+        vox = shell.active_voxels
+        cx = vox[:, 0 : 1] + _CUBE_CORNER_OFFSETS[np.newaxis, :, 0]
+        cy = vox[:, 1 : 2] + _CUBE_CORNER_OFFSETS[np.newaxis, :, 1]
+        cz = vox[:, 2 : 3] + _CUBE_CORNER_OFFSETS[np.newaxis, :, 2]
+        corner_flat = ((cx % fnx) * fny + (cy % fny)) * fnz + (cz % fnz)
+        corner_pos = np.searchsorted(pts, corner_flat)
+
+    return np.max(curv_pt[corner_pos], axis=1)
+
+
+def _factor_int_primes(n: int) -> list[int]:
+    """Return prime factors of ``n >= 1`` in ascending order (e.g. ``4 -> [2, 2]``, ``6 -> [2, 3]``)."""
+    if n <= 1:
+        return [1]
+    factors: list[int] = []
+    d = 2
+    rem = int(n)
+    while d * d <= rem:
+        while rem % d == 0:
+            factors.append(d)
+            rem //= d
+        d += 1 if d == 2 else 2
+    if rem > 1:
+        factors.append(rem)
+    return factors
+
+
+def _factor_refine_stages(sx: int, sy: int, sz: int) -> list[tuple[int, int, int]]:
+    """Decompose ``(sx, sy, sz)`` into cascaded refinement stages.
+
+    Examples:
+        - ``(1, 1, 1) -> [(1, 1, 1)]``
+        - ``(2, 2, 2) -> [(2, 2, 2)]``
+        - ``(3, 3, 3) -> [(3, 3, 3)]``
+        - ``(4, 4, 4) -> [(2, 2, 2), (2, 2, 2)]``
+        - ``(6, 6, 6) -> [(2, 2, 2), (3, 3, 3)]``
+        - ``(8, 8, 8) -> [(2, 2, 2), (2, 2, 2), (2, 2, 2)]``
+        - ``(4, 4, 2) -> [(2, 2, 2), (2, 2, 1)]``
+    """
+    if sx == 1 and sy == 1 and sz == 1:
+        return [(1, 1, 1)]
+    fx = _factor_int_primes(sx)
+    fy = _factor_int_primes(sy)
+    fz = _factor_int_primes(sz)
+    n_stages = max(len(fx), len(fy), len(fz))
+    fx += [1] * (n_stages - len(fx))
+    fy += [1] * (n_stages - len(fy))
+    fz += [1] * (n_stages - len(fz))
+    return [(fx[i], fy[i], fz[i]) for i in range(n_stages)]
+
+
+def _prefilter_subvoxels_trilinear(
+    parent_vox: np.ndarray,
+    parent_corners_e: np.ndarray,
+    parent_curv: np.ndarray,
+    stage: tuple[int, int, int],
+    *,
+    fermi_energy: float,
+    window: float,
+    curv_safety: float = 2.0,
+    chunk_size: int = 4096,
+) -> np.ndarray:
+    """Pre-filter ``dsx * dsy * dsz`` fine sub-voxels inside each parent voxel via trilinear bounds.
+
+    Used when a single stage has ``max(stage) >= 3`` (e.g. prime ``refine=3`` or ``5``)
+    to skip fine sub-voxels that are provably far from ``fermi_energy`` given the
+    8 parent corner energies plus ``curv_safety * parent_curv``.
+    """
+    dsx, dsy, dsz = stage
+    n_pv = int(parent_vox.shape[0])
+    if n_pv == 0:
+        return np.empty((0, 3), dtype=np.int64)
+
+    tx = np.linspace(0.0, 1.0, dsx + 1, dtype=np.float64)
+    ty = np.linspace(0.0, 1.0, dsy + 1, dtype=np.float64)
+    tz = np.linspace(0.0, 1.0, dsz + 1, dtype=np.float64)
+    TX, TY, TZ = np.meshgrid(tx, ty, tz, indexing="ij")  # (dsx+1, dsy+1, dsz+1)
+
+    w_sub = np.empty((dsx + 1, dsy + 1, dsz + 1, 8), dtype=np.float64)
+    for c_idx, (ox, oy, oz) in enumerate(_CUBE_CORNER_OFFSETS):
+        wx = TX if ox else (1.0 - TX)
+        wy = TY if oy else (1.0 - TY)
+        wz = TZ if oz else (1.0 - TZ)
+        w_sub[..., c_idx] = wx * wy * wz
+
+    sub_x, sub_y, sub_z = np.meshgrid(
+        np.arange(dsx, dtype=np.int64),
+        np.arange(dsy, dtype=np.int64),
+        np.arange(dsz, dtype=np.int64),
+        indexing="ij",
+    )
+    sub_offsets = np.column_stack([sub_x.ravel(), sub_y.ravel(), sub_z.ravel()])  # (S, 3)
+    stage_vec = np.array([dsx, dsy, dsz], dtype=np.int64)
+    ef = float(fermi_energy)
+
+    kept_chunks: list[np.ndarray] = []
+    for start in range(0, n_pv, chunk_size):
+        stop = min(start + chunk_size, n_pv)
+        ce = parent_corners_e[start:stop]  # (V, 8, nb)
+        cv = parent_curv[start:stop]  # (V, nb)
+        sub_e = np.einsum("ijkc,vcb->vijkb", w_sub, ce)
+
+        s_min = np.full((stop - start, dsx, dsy, dsz, ce.shape[2]), np.inf, dtype=np.float64)
+        s_max = np.full((stop - start, dsx, dsy, dsz, ce.shape[2]), -np.inf, dtype=np.float64)
+        for ox, oy, oz in _CUBE_CORNER_OFFSETS:
+            sl = sub_e[:, ox : ox + dsx, oy : oy + dsy, oz : oz + dsz, :]
+            np.minimum(s_min, sl, out=s_min)
+            np.maximum(s_max, sl, out=s_max)
+
+        pad = float(window) + float(curv_safety) * cv[:, np.newaxis, np.newaxis, np.newaxis, :]
+        keep_sub = np.any((s_min <= ef + pad) & (s_max >= ef - pad), axis=-1)  # (V, dsx, dsy, dsz)
+        keep_flat = keep_sub.reshape(stop - start, -1)  # (V, S)
+        v_idx, s_idx = np.nonzero(keep_flat)
+        if v_idx.size > 0:
+            vox_out = parent_vox[start + v_idx] * stage_vec + sub_offsets[s_idx]
+            kept_chunks.append(vox_out)
+
+    if not kept_chunks:
+        return np.empty((0, 3), dtype=np.int64)
+    return np.ascontiguousarray(np.concatenate(kept_chunks, axis=0), dtype=np.int64)
+
+
 def refine_fermi3d_shell(
     coarse: Fermi3DResult,
     *,
@@ -1682,7 +2069,9 @@ def refine_fermi3d_shell(
     wout: WoutData | None = None,
     spin_metadata: SpinMetadata | None = None,
     fermi_energy: float | None = None,
-    shell_window: float = DEFAULT_SHELL_WINDOW,
+    shell_window: float | None = DEFAULT_SHELL_WINDOW,
+    target_window: float = 0.0,
+    trim: bool = True,
     wf_indices_0based: Sequence[int] | None = None,
     compute_velocity: bool = False,
     tr_symm: bool | None = None,
@@ -1692,19 +2081,37 @@ def refine_fermi3d_shell(
 ) -> Fermi3DShell:
     """Build a sparse fine-voxel :class:`Fermi3DShell` guided by a coarse :class:`Fermi3DResult`.
 
-    Marks coarse voxels whose 8 corners straddle ``fermi_energy`` or lie within
-    ``max(shell_window, 0.5 * local_voxel_span)`` of ``fermi_energy``, subdivides
-    only those active coarse voxels by ``refine = (sx, sy, sz)``, applies
-    :class:`~qm_wannier.symmetry.Symmetry` to the unique active fine corners,
-    diagonalizes only the irreducible fine points (skipping diagonalization
-    entirely when ``refine == (1, 1, 1)``), and stores only active bands.
+    Active-voxel selection:
+        - When ``shell_window is None`` (**auto**, default): flags every coarse voxel
+          whose 8 corners satisfy ``c_min <= E_F + target_window + curv_vox`` and
+          ``c_max >= E_F - target_window - curv_vox``, where ``curv_vox`` is the local
+          coarse-grid discrete curvature sag bound :math:`\\frac{1}{8}\\sum_\\alpha |\\Delta^2_\\alpha E|`.
+          ``target_window`` defaults to ``0.0`` eV for ``fermi3D`` / geometric nesting
+          and ``4.5 * sigma`` for Gaussian nesting.
+        - When ``shell_window`` is an explicit non-negative float: honors that exact
+          energy half-window (``c_min <= E_F + shell_window`` and ``c_max >= E_F - shell_window``)
+          without overriding it with a coarse-span floor.
+
+    Cascaded refinement & trimming:
+        - Composite factors (e.g. ``refine=4 -> 2x2``, ``6 -> 2x3``, ``8 -> 2x2x2``)
+          are refined hierarchically stage by stage, trimming intermediate shells with
+          local sparse curvature protection between stages and computing optional
+          ``--wf`` / ``--velocity`` only on the final stage.
+        - Large prime stages (e.g. ``refine=3`` or ``5``) apply trilinear sub-voxel
+          pre-filtering using parent corner energies plus ``2 * curvature`` before
+          diagonalizing.
+        - When ``trim=True`` (default) and ``refine > 1``, the final shell is trimmed
+          via :meth:`Fermi3DShell.trim` to the exact target ``stored_window`` so unused
+          fine voxels and k-points are pruned cleanly.
     """
     log = configure_logging(verbosity, logger=logger)
     sx, sy, sz = _normalize_refine_spec(refine)
     if sx < 1 or sy < 1 or sz < 1:
         raise Fermi3DError(f"refine_fermi3d_shell requires refine >= 1, got {(sx, sy, sz)}.")
-    if shell_window < 0.0:
+    if shell_window is not None and shell_window < 0.0:
         raise Fermi3DError(f"shell_window must be >= 0.0 eV, got {shell_window}.")
+    if target_window < 0.0:
+        raise Fermi3DError(f"target_window must be >= 0.0 eV, got {target_window}.")
 
     t0 = time.perf_counter()
     nx, ny, nz = coarse.grid
@@ -1720,8 +2127,18 @@ def refine_fermi3d_shell(
         np.minimum(c_min, sl, out=c_min)
         np.maximum(c_max, sl, out=c_max)
 
-    span = c_max - c_min
-    pad = np.maximum(float(shell_window), 0.5 * span)
+    curv_vox_coarse = _coarse_curvature_margin(coarse.energies)
+    if shell_window is None:
+        eff_target = float(target_window)
+        pad: np.ndarray | float = eff_target + curv_vox_coarse
+        stored_window = eff_target
+        med_curv = float(np.median(curv_vox_coarse)) if curv_vox_coarse.size else 0.0
+        win_desc = f"auto(target={eff_target:.4f} + curv[med={med_curv:.4f}] eV)"
+    else:
+        stored_window = float(shell_window)
+        pad = stored_window
+        win_desc = f"{stored_window:.4f} eV"
+
     active_vb = (c_min <= ef + pad) & (c_max >= ef - pad)  # (nx, ny, nz, nbands)
 
     active_coarse_mask = np.any(active_vb, axis=3)  # (nx, ny, nz)
@@ -1763,17 +2180,17 @@ def refine_fermi3d_shell(
 
     if active_coarse_vox.shape[0] == 0 or band_indices.size == 0:
         log.warning(
-            "No active voxels found around E_F=%.4f eV (shell_window=%.3f eV); "
+            "No active voxels found around E_F=%.4f eV (shell_window=%s); "
             "returning empty Fermi3DShell.",
             ef,
-            shell_window,
+            win_desc,
         )
         return Fermi3DShell(
             coarse_grid=(nx, ny, nz),
             refine=(sx, sy, sz),
             fine_grid=fine_grid,
             fermi_energy=ef,
-            shell_window=float(shell_window),
+            shell_window=stored_window,
             band_indices=band_indices,
             num_wann=num_wann,
             active_voxels=np.empty((0, 3), dtype=np.int64),
@@ -1799,150 +2216,39 @@ def refine_fermi3d_shell(
             source_wout=str(wout.source) if (wout is not None and wout.source is not None) else None,
         )
 
-    # Subdivide each active coarse voxel into sx * sy * sz fine voxels.
-    sub_x, sub_y, sub_z = np.meshgrid(
-        np.arange(sx, dtype=np.int64),
-        np.arange(sy, dtype=np.int64),
-        np.arange(sz, dtype=np.int64),
-        indexing="ij",
-    )
-    sub_offsets = np.column_stack([sub_x.ravel(), sub_y.ravel(), sub_z.ravel()])  # (S, 3)
-    fine_vox = (
-        active_coarse_vox[:, np.newaxis, :] * np.array([sx, sy, sz], dtype=np.int64)
-        + sub_offsets[np.newaxis, :, :]
-    ).reshape(-1, 3)
+    # Build initial refine=(1, 1, 1) shell directly from coarse energies (zero extra diag).
+    cx0 = active_coarse_vox[:, 0 : 1] + _CUBE_CORNER_OFFSETS[np.newaxis, :, 0]
+    cy0 = active_coarse_vox[:, 1 : 2] + _CUBE_CORNER_OFFSETS[np.newaxis, :, 1]
+    cz0 = active_coarse_vox[:, 2 : 3] + _CUBE_CORNER_OFFSETS[np.newaxis, :, 2]
+    corner_flat0 = ((cx0 % nx) * ny + (cy0 % ny)) * nz + (cz0 % nz)
+    pts0 = np.unique(corner_flat0.ravel()).astype(np.int64)
 
-    # Unique periodic fine-grid corner points needed for all active fine voxels.
-    cx = fine_vox[:, 0 : 1] + _CUBE_CORNER_OFFSETS[np.newaxis, :, 0]
-    cy = fine_vox[:, 1 : 2] + _CUBE_CORNER_OFFSETS[np.newaxis, :, 1]
-    cz = fine_vox[:, 2 : 3] + _CUBE_CORNER_OFFSETS[np.newaxis, :, 2]
-    corner_flat = ((cx % fnx) * fny + (cy % fny)) * fnz + (cz % fnz)
-    active_point_indices = np.unique(corner_flat.ravel()).astype(np.int64)
-    n_pts = int(active_point_indices.size)
-
-    weights_shell: np.ndarray | None = None
-    vel_shell: np.ndarray | None = None
-
+    e_flat0 = coarse.energies.reshape(-1, nbands)
+    e_shell0 = np.ascontiguousarray(e_flat0[pts0][:, band_indices], dtype=np.float64)
+    w_shell0: np.ndarray | None = None
+    v_shell0: np.ndarray | None = None
     if (sx, sy, sz) == (1, 1, 1):
-        # Reuse already-computed coarse energies directly (zero extra diagonalizations!).
-        e_flat = coarse.energies.reshape(-1, nbands)
-        energies_shell = np.ascontiguousarray(
-            e_flat[active_point_indices][:, band_indices], dtype=np.float64
-        )
         if wf_0b_tuple is not None and coarse.weights is not None:
             w_flat = coarse.weights.reshape(-1, nbands)
-            weights_shell = np.ascontiguousarray(
-                w_flat[active_point_indices][:, band_indices], dtype=np.float64
-            )
+            w_shell0 = np.ascontiguousarray(w_flat[pts0][:, band_indices], dtype=np.float64)
         if compute_velocity and coarse.fermi_velocity is not None:
             v_flat = coarse.fermi_velocity.reshape(-1, nbands)
-            vel_shell = np.ascontiguousarray(
-                v_flat[active_point_indices][:, band_indices], dtype=np.float64
-            )
-        n_ibz_eval = 0
-    else:
-        if hr is None:
-            raise Fermi3DError(
-                f"Refining with factor {(sx, sy, sz)} requires a tight-binding Hamiltonian (--hr)."
-            )
+            v_shell0 = np.ascontiguousarray(v_flat[pts0][:, band_indices], dtype=np.float64)
 
-        # Convert flat fine indices -> fractional coordinates in [0, 1)^3.
-        f_iz = active_point_indices % fnz
-        rem = active_point_indices // fnz
-        f_iy = rem % fny
-        f_ix = rem // fny
-        k_active_frac = np.column_stack(
-            [f_ix / float(fnx), f_iy / float(fny), f_iz / float(fnz)]
-        )
-
-        # Reduce active fine points with Symmetry (obeying SOC --wf safety rules!).
-        sym = Symmetry(
-            hr,
-            wout=wout,
-            tr_symm=tr_symm,
-            use_sym=use_sym,
-            verbosity=verbosity,
-            logger=log,
-        )
-        eff_tr: bool | None = None
-        eff_sym: bool | None = None
-        if wf_0b_tuple is not None:
-            # Crystal ops mix Wannier orbitals; skip crystal ops when computing --wf.
-            eff_sym = False
-            if sym.use_tr and sym.tr_info is not None and not sym.tr_info.has_tr_basis:
-                log.warning(
-                    "Skipping TRS on refined shell for --wf because the Wannier basis is not T-covariant."
-                )
-                eff_tr = False
-
-        k_ibz_frac = sym.reduce_points(
-            k_active_frac,
-            apply_tr=eff_tr,
-            apply_sym=eff_sym,
-        )
-        n_ibz_eval = int(k_ibz_frac.shape[0])
-
-        if compute_velocity:
-            if lattice_vectors is None:
-                raise Fermi3DError(
-                    "Lattice vectors (.wout) are required for --velocity on refined shells."
-                )
-            e_ibz, v_ibz, _ = solve_hr_bands_and_velocity(
-                hr, k_ibz_frac, lattice_vectors, keep_eigenvectors=False
-            )
-            if nbands != hr.num_wann:
-                # Coarse data (e.g. crossing-only .bxsf) holds a subset of bands whose local
-                # indices 0..nbands-1 do NOT match global _hr.dat band indices 0..num_wann-1.
-                # Re-identify active global band indices directly from the diagonalized e_ibz.
-                e_min_b = np.min(e_ibz, axis=0)
-                e_max_b = np.max(e_ibz, axis=0)
-                band_indices = np.flatnonzero(
-                    (e_min_b <= ef + float(shell_window))
-                    & (e_max_b >= ef - float(shell_window))
-                ).astype(np.int64)
-            energies_shell = np.ascontiguousarray(
-                sym.unpack_points(e_ibz[:, band_indices]), dtype=np.float64
-            )
-            vel_shell = np.ascontiguousarray(
-                sym.unpack_points(v_ibz[:, band_indices]), dtype=np.float64
-            )
-        else:
-            e_ibz, w_ibz, _ = solve_hr_kpoints(
-                hr,
-                k_ibz_frac,
-                wf_indices_0based=wf_0b_tuple,
-                keep_eigenvectors=False,
-            )
-            if nbands != hr.num_wann:
-                # Re-identify active global _hr.dat band indices (see note above).
-                e_min_b = np.min(e_ibz, axis=0)
-                e_max_b = np.max(e_ibz, axis=0)
-                band_indices = np.flatnonzero(
-                    (e_min_b <= ef + float(shell_window))
-                    & (e_max_b >= ef - float(shell_window))
-                ).astype(np.int64)
-            energies_shell = np.ascontiguousarray(
-                sym.unpack_points(e_ibz[:, band_indices]), dtype=np.float64
-            )
-            if w_ibz is not None:
-                weights_shell = np.ascontiguousarray(
-                    sym.unpack_points(w_ibz[:, band_indices]), dtype=np.float64
-                )
-
-    shell = Fermi3DShell(
+    current = Fermi3DShell(
         coarse_grid=(nx, ny, nz),
-        refine=(sx, sy, sz),
-        fine_grid=fine_grid,
+        refine=(1, 1, 1),
+        fine_grid=(nx, ny, nz),
         fermi_energy=ef,
-        shell_window=float(shell_window),
+        shell_window=stored_window,
         band_indices=band_indices,
         num_wann=num_wann,
-        active_voxels=fine_vox,
-        active_point_indices=active_point_indices,
-        energies=energies_shell,
-        weights=weights_shell,
-        wf_indices_0based=wf_0b_tuple if weights_shell is not None else None,
-        fermi_velocity=vel_shell,
+        active_voxels=active_coarse_vox,
+        active_point_indices=pts0,
+        energies=e_shell0,
+        weights=w_shell0,
+        wf_indices_0based=wf_0b_tuple if w_shell0 is not None else None,
+        fermi_velocity=v_shell0,
         lattice_vectors=lattice_vectors,
         recip_vectors=recip_vectors,
         atom_symbols=atom_symbols,
@@ -1952,32 +2258,342 @@ def refine_fermi3d_shell(
         source_wout=str(wout.source) if (wout is not None and wout.source is not None) else None,
     )
 
+    if (sx, sy, sz) == (1, 1, 1):
+        elapsed = time.perf_counter() - t0
+        log.info(
+            "Built sparse Fermi3DShell: coarse %dx%dx%d x refine 1x1x1 -> effective %dx%dx%d "
+            "(%d/%d active voxels = %.1f%%, %d unique fine pts, 0 IBZ evals, %d/%d active bands, "
+            "E_F=%.4f eV, shell_window=%s) in %.3f s.",
+            nx,
+            ny,
+            nz,
+            nx,
+            ny,
+            nz,
+            current.n_voxels_active,
+            current.n_voxels_total,
+            100.0 * current.active_fraction,
+            current.n_points_active,
+            current.band_indices.size,
+            num_wann,
+            ef,
+            win_desc,
+            elapsed,
+        )
+        return current
+
+    if hr is None:
+        raise Fermi3DError(
+            f"Refining with factor {(sx, sy, sz)} requires a tight-binding Hamiltonian (--hr)."
+        )
+    if compute_velocity and lattice_vectors is None:
+        raise Fermi3DError(
+            "Lattice vectors (.wout) are required for --velocity on refined shells."
+        )
+
+    # Instantiate Symmetry once and reuse across all cascaded refinement stages.
+    sym = Symmetry(
+        hr,
+        wout=wout,
+        tr_symm=tr_symm,
+        use_sym=use_sym,
+        verbosity=verbosity,
+        logger=log,
+    )
+    eff_tr_final: bool | None = None
+    eff_sym_final: bool | None = None
+    if wf_0b_tuple is not None:
+        # Crystal ops mix Wannier orbitals; skip crystal ops on the final stage when computing --wf.
+        eff_sym_final = False
+        if sym.use_tr and sym.tr_info is not None and not sym.tr_info.has_tr_basis:
+            log.warning(
+                "Skipping TRS on refined shell for --wf because the Wannier basis is not T-covariant."
+            )
+            eff_tr_final = False
+
+    stages = _factor_refine_stages(sx, sy, sz)
+    total_ibz_evals = 0
+    cum_rx, cum_ry, cum_rz = 1, 1, 1
+    bands_are_global = nbands == hr.num_wann
+
+    for st_idx, (dsx, dsy, dsz) in enumerate(stages):
+        is_last = st_idx == len(stages) - 1
+        pnx, pny, pnz = current.fine_grid
+        snx, sny, snz = pnx * dsx, pny * dsy, pnz * dsz
+        cum_rx *= dsx
+        cum_ry *= dsy
+        cum_rz *= dsz
+
+        if current.n_voxels_active == 0 or current.band_indices.size == 0:
+            current = Fermi3DShell(
+                coarse_grid=(nx, ny, nz),
+                refine=(cum_rx, cum_ry, cum_rz),
+                fine_grid=(snx, sny, snz),
+                fermi_energy=ef,
+                shell_window=stored_window,
+                band_indices=current.band_indices,
+                num_wann=num_wann,
+                active_voxels=np.empty((0, 3), dtype=np.int64),
+                active_point_indices=np.empty((0,), dtype=np.int64),
+                energies=np.empty((0, current.band_indices.size), dtype=np.float64),
+                weights=(
+                    np.empty((0, current.band_indices.size), dtype=np.float64)
+                    if (is_last and wf_0b_tuple is not None)
+                    else None
+                ),
+                wf_indices_0based=wf_0b_tuple if is_last else None,
+                fermi_velocity=(
+                    np.empty((0, current.band_indices.size), dtype=np.float64)
+                    if (is_last and compute_velocity)
+                    else None
+                ),
+                lattice_vectors=lattice_vectors,
+                recip_vectors=recip_vectors,
+                atom_symbols=atom_symbols,
+                atom_frac_coords=atom_frac_coords,
+                spinors=spinors_flag,
+                source_hr=current.source_hr,
+                source_wout=current.source_wout,
+            )
+            continue
+
+        # Subdivide active parent voxels into (dsx, dsy, dsz) child voxels.
+        # For stages with max(stage) >= 3 (e.g. prime refine=3 or 5), pre-filter sub-voxels
+        # using trilinear parent corner bounds + 2*curvature to avoid O(S^3) waste.
+        if max(dsx, dsy, dsz) >= 3:
+            pv = current.active_voxels
+            pcx = pv[:, 0 : 1] + _CUBE_CORNER_OFFSETS[np.newaxis, :, 0]
+            pcy = pv[:, 1 : 2] + _CUBE_CORNER_OFFSETS[np.newaxis, :, 1]
+            pcz = pv[:, 2 : 3] + _CUBE_CORNER_OFFSETS[np.newaxis, :, 2]
+            p_flat = ((pcx % pnx) * pny + (pcy % pny)) * pnz + (pcz % pnz)
+            p_pos = np.searchsorted(current.active_point_indices, p_flat)
+            p_corners_e = current.energies[p_pos]  # (N_pv, 8, nb_cur)
+            if st_idx == 0:
+                p_curv = curv_vox_coarse[pv[:, 0], pv[:, 1], pv[:, 2]][:, band_indices]
+            else:
+                p_curv = _sparse_curvature_margin(current, corner_pos=p_pos)
+            child_vox = _prefilter_subvoxels_trilinear(
+                pv,
+                p_corners_e,
+                p_curv,
+                (dsx, dsy, dsz),
+                fermi_energy=ef,
+                window=stored_window,
+            )
+        else:
+            sub_x, sub_y, sub_z = np.meshgrid(
+                np.arange(dsx, dtype=np.int64),
+                np.arange(dsy, dtype=np.int64),
+                np.arange(dsz, dtype=np.int64),
+                indexing="ij",
+            )
+            sub_offsets = np.column_stack([sub_x.ravel(), sub_y.ravel(), sub_z.ravel()])
+            child_vox = (
+                current.active_voxels[:, np.newaxis, :]
+                * np.array([dsx, dsy, dsz], dtype=np.int64)
+                + sub_offsets[np.newaxis, :, :]
+            ).reshape(-1, 3)
+
+        if child_vox.shape[0] == 0:
+            current = Fermi3DShell(
+                coarse_grid=(nx, ny, nz),
+                refine=(cum_rx, cum_ry, cum_rz),
+                fine_grid=(snx, sny, snz),
+                fermi_energy=ef,
+                shell_window=stored_window,
+                band_indices=current.band_indices,
+                num_wann=num_wann,
+                active_voxels=np.empty((0, 3), dtype=np.int64),
+                active_point_indices=np.empty((0,), dtype=np.int64),
+                energies=np.empty((0, current.band_indices.size), dtype=np.float64),
+                weights=(
+                    np.empty((0, current.band_indices.size), dtype=np.float64)
+                    if (is_last and wf_0b_tuple is not None)
+                    else None
+                ),
+                wf_indices_0based=wf_0b_tuple if is_last else None,
+                fermi_velocity=(
+                    np.empty((0, current.band_indices.size), dtype=np.float64)
+                    if (is_last and compute_velocity)
+                    else None
+                ),
+                lattice_vectors=lattice_vectors,
+                recip_vectors=recip_vectors,
+                atom_symbols=atom_symbols,
+                atom_frac_coords=atom_frac_coords,
+                spinors=spinors_flag,
+                source_hr=current.source_hr,
+                source_wout=current.source_wout,
+            )
+            continue
+
+        cx = child_vox[:, 0 : 1] + _CUBE_CORNER_OFFSETS[np.newaxis, :, 0]
+        cy = child_vox[:, 1 : 2] + _CUBE_CORNER_OFFSETS[np.newaxis, :, 1]
+        cz = child_vox[:, 2 : 3] + _CUBE_CORNER_OFFSETS[np.newaxis, :, 2]
+        corner_flat = ((cx % snx) * sny + (cy % sny)) * snz + (cz % snz)
+        child_pts = np.unique(corner_flat.ravel()).astype(np.int64)
+
+        f_iz = child_pts % snz
+        rem = child_pts // snz
+        f_iy = rem % sny
+        f_ix = rem // sny
+        k_active_frac = np.column_stack(
+            [f_ix / float(snx), f_iy / float(sny), f_iz / float(snz)]
+        )
+
+        # Intermediate stages only need eigenvalues, so full crystal + TRS symmetry always applies!
+        stage_tr = eff_tr_final if is_last else None
+        stage_sym = eff_sym_final if is_last else None
+        k_ibz_frac = sym.reduce_points(
+            k_active_frac,
+            apply_tr=stage_tr,
+            apply_sym=stage_sym,
+            grid=(snx, sny, snz),
+        )
+        n_ibz_stage = int(k_ibz_frac.shape[0])
+        total_ibz_evals += n_ibz_stage
+
+        weights_stage: np.ndarray | None = None
+        vel_stage: np.ndarray | None = None
+        cur_bands = current.band_indices
+
+        if is_last and compute_velocity:
+            assert lattice_vectors is not None
+            e_ibz, v_ibz, _ = solve_hr_bands_and_velocity(
+                hr, k_ibz_frac, lattice_vectors, keep_eigenvectors=False
+            )
+            if not bands_are_global:
+                e_min_b = np.min(e_ibz, axis=0)
+                e_max_b = np.max(e_ibz, axis=0)
+                cur_bands = np.flatnonzero(
+                    (e_min_b <= ef + stored_window) & (e_max_b >= ef - stored_window)
+                ).astype(np.int64)
+                bands_are_global = True
+            energies_stage = np.ascontiguousarray(
+                sym.unpack_points(e_ibz[:, cur_bands]), dtype=np.float64
+            )
+            vel_stage = np.ascontiguousarray(
+                sym.unpack_points(v_ibz[:, cur_bands]), dtype=np.float64
+            )
+        else:
+            stage_wf = wf_0b_tuple if is_last else None
+            e_ibz, w_ibz, _ = solve_hr_kpoints(
+                hr,
+                k_ibz_frac,
+                wf_indices_0based=stage_wf,
+                keep_eigenvectors=False,
+            )
+            if not bands_are_global:
+                e_min_b = np.min(e_ibz, axis=0)
+                e_max_b = np.max(e_ibz, axis=0)
+                cur_bands = np.flatnonzero(
+                    (e_min_b <= ef + stored_window) & (e_max_b >= ef - stored_window)
+                ).astype(np.int64)
+                bands_are_global = True
+            energies_stage = np.ascontiguousarray(
+                sym.unpack_points(e_ibz[:, cur_bands]), dtype=np.float64
+            )
+            if w_ibz is not None:
+                weights_stage = np.ascontiguousarray(
+                    sym.unpack_points(w_ibz[:, cur_bands]), dtype=np.float64
+                )
+
+        current = Fermi3DShell(
+            coarse_grid=(nx, ny, nz),
+            refine=(cum_rx, cum_ry, cum_rz),
+            fine_grid=(snx, sny, snz),
+            fermi_energy=ef,
+            shell_window=stored_window,
+            band_indices=cur_bands,
+            num_wann=num_wann,
+            active_voxels=child_vox,
+            active_point_indices=child_pts,
+            energies=energies_stage,
+            weights=weights_stage,
+            wf_indices_0based=wf_0b_tuple if weights_stage is not None else None,
+            fermi_velocity=vel_stage,
+            lattice_vectors=lattice_vectors,
+            recip_vectors=recip_vectors,
+            atom_symbols=atom_symbols,
+            atom_frac_coords=atom_frac_coords,
+            spinors=spinors_flag,
+            source_hr=current.source_hr,
+            source_wout=current.source_wout,
+        )
+
+        # Between cascaded stages: trim using real diagonalized energies + local curvature margin.
+        # After the final stage (if trim=True): trim cleanly to exact stored_window.
+        if not is_last:
+            pre_vox = current.n_voxels_active
+            current = current.trim(
+                window=stored_window,
+                fermi_energy=ef,
+                include_curvature=(shell_window is None),
+            )
+            log.info(
+                "Cascaded refine stage %d/%d (%dx%dx%d -> %dx%dx%d): %d IBZ evals; "
+                "trimmed %d -> %d voxels (%.1f%% of %dx%dx%d).",
+                st_idx + 1,
+                len(stages),
+                pnx,
+                pny,
+                pnz,
+                snx,
+                sny,
+                snz,
+                n_ibz_stage,
+                pre_vox,
+                current.n_voxels_active,
+                100.0 * current.active_fraction,
+                snx,
+                sny,
+                snz,
+            )
+        elif trim:
+            pre_vox = current.n_voxels_active
+            current = current.trim(
+                window=stored_window,
+                fermi_energy=ef,
+                include_curvature=False,
+            )
+            if pre_vox != current.n_voxels_active:
+                log.debug(
+                    "Post-refinement trim: %d -> %d fine voxels (%.1f%% -> %.1f%%), %d unique pts.",
+                    pre_vox,
+                    current.n_voxels_active,
+                    100.0 * float(pre_vox) / float(current.n_voxels_total),
+                    100.0 * current.active_fraction,
+                    current.n_points_active,
+                )
+
     elapsed = time.perf_counter() - t0
+    stage_desc = " -> ".join(f"{a}x{b}x{c}" for a, b, c in stages)
     log.info(
-        "Built sparse Fermi3DShell: coarse %dx%dx%d x refine %dx%dx%d -> effective %dx%dx%d "
-        "(%d/%d active voxels = %.1f%%, %d unique fine pts, %d IBZ evals, %d/%d active bands, "
-        "E_F=%.4f eV, shell_window=%.3f eV) in %.3f s.",
+        "Built sparse Fermi3DShell: coarse %dx%dx%d x refine %dx%dx%d [%s] -> effective %dx%dx%d "
+        "(%d/%d active voxels = %.1f%%, %d unique fine pts, %d total IBZ evals, %d/%d active bands, "
+        "E_F=%.4f eV, shell_window=%s) in %.3f s.",
         nx,
         ny,
         nz,
         sx,
         sy,
         sz,
+        stage_desc,
         fnx,
         fny,
         fnz,
-        shell.n_voxels_active,
-        shell.n_voxels_total,
-        100.0 * shell.active_fraction,
-        n_pts,
-        n_ibz_eval,
-        band_indices.size,
+        current.n_voxels_active,
+        current.n_voxels_total,
+        100.0 * current.active_fraction,
+        current.n_points_active,
+        total_ibz_evals,
+        current.band_indices.size,
         num_wann,
         ef,
-        shell_window,
+        win_desc,
         elapsed,
     )
-    return shell
+    return current
 
 
 def save_fermi3d_shell(
@@ -2893,7 +3509,7 @@ class Fermi3DWorkflow:
         *,
         grid: tuple[int, int, int] | None = None,
         refine: int | Sequence[int] | None = _UNSET,
-        shell_window: float | None = None,
+        shell_window: float | None = _UNSET,
         keep_eigenvectors: bool = False,
         tr_symm: bool | None = _UNSET,
         use_sym: bool = _UNSET,
@@ -2909,8 +3525,8 @@ class Fermi3DWorkflow:
         """
         if refine is not _UNSET:
             self.config.refine = _normalize_refine_spec(refine)
-        if shell_window is not None:
-            self.config.shell_window = float(shell_window)
+        if shell_window is not _UNSET:
+            self.config.shell_window = None if shell_window is None else float(shell_window)
         if grid is not None:
             if len(grid) != 3:
                 raise Fermi3DError(
