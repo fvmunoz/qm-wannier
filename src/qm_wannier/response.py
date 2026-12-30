@@ -79,6 +79,7 @@ from qm_wannier.fermi3d import (
     Fermi3DResult,
     Fermi3DWorkflow,
     read_bxsf,
+    validate_bxsf_consistency,
 )
 from qm_wannier.io import HRData, SpinMetadata, WoutData, configure_logging, read_hr_dat
 from qm_wannier.symmetry import Symmetry, SymmetryError
@@ -416,6 +417,7 @@ class Response1DConfig:
     qpath_segments: list[list[str]] | None = field(default=None, init=False)
     num_ticks: int | None = None
     grid: tuple[int, int, int] = DEFAULT_FERMI3D_GRID
+    grid_explicit: bool = False
     fermi_energy: float | None = None
     smearing: float | None = None
     eta: float = DEFAULT_LINDHARD_ETA
@@ -454,10 +456,6 @@ class Response1DConfig:
                 f"Invalid response mode {self.mode!r}; expected 'nesting' or 'lindhard'."
             )
 
-        if self.hr_path is not None and self.input_bxsf_path is not None:
-            raise ResponseError(
-                "Options --hr and --in-bxsf/--input-bxsf are mutually exclusive; provide only one."
-            )
         if (
             require_source
             and not has_precomputed_fermi3d
@@ -578,23 +576,7 @@ class Response1DWorkflow:
         self.result: Response1DResult | None = None
         self._fermi3d_params: tuple[tuple[int, int, int], bool | None, bool] | None = None
 
-        if self.fermi3d_result is not None:
-            self.logger.info(
-                "Using precomputed Fermi3DResult (%dx%dx%d grid, %d bands).",
-                *self.fermi3d_result.grid,
-                self.fermi3d_result.energies.shape[3],
-            )
-        elif self.config.input_bxsf_path is not None:
-            try:
-                self.fermi3d_result = read_bxsf(
-                    self.config.input_bxsf_path,
-                    verbosity=self.config.verbosity,
-                    logger=self.logger,
-                )
-            except Fermi3DError as exc:
-                raise ResponseError(str(exc)) from exc
-        elif self.hr is None:
-            assert self.config.hr_path is not None
+        if self.hr is None and self.config.hr_path is not None and not self._precomputed_fermi3d:
             spinors = (
                 self.config.spin_metadata.spinors
                 if self.config.spin_metadata is not None
@@ -613,6 +595,31 @@ class Response1DWorkflow:
                 verbosity=self.config.verbosity,
                 logger=self.logger,
             )
+
+        if self.fermi3d_result is not None:
+            self.logger.info(
+                "Using precomputed Fermi3DResult (%dx%dx%d grid, %d bands).",
+                *self.fermi3d_result.grid,
+                self.fermi3d_result.energies.shape[3],
+            )
+        elif self.config.input_bxsf_path is not None:
+            try:
+                self.fermi3d_result = read_bxsf(
+                    self.config.input_bxsf_path,
+                    verbosity=self.config.verbosity,
+                    logger=self.logger,
+                )
+                validate_bxsf_consistency(
+                    self.fermi3d_result,
+                    bxsf_path=self.config.input_bxsf_path,
+                    hr=self.hr,
+                    wout=self.config.wout,
+                    expected_grid=self.config.grid if self.config.grid_explicit else None,
+                    expected_fermi_energy=self.config.fermi_energy,
+                    logger=self.logger,
+                )
+            except Fermi3DError as exc:
+                raise ResponseError(str(exc)) from exc
 
     def _ensure_fermi3d_result(self) -> Fermi3DResult:
         """Populate or reuse ``self.fermi3d_result`` (diagonalizing via ``Fermi3DWorkflow`` only when needed)."""
@@ -902,6 +909,7 @@ class Response2DConfig:
     bz: bool = False
     qgrid: tuple[int, int] = DEFAULT_RESPONSE2D_QGRID
     grid: tuple[int, int, int] = DEFAULT_FERMI3D_GRID
+    grid_explicit: bool = False
     fermi_energy: float | None = None
     smearing: float | None = None
     eta: float = DEFAULT_LINDHARD_ETA
@@ -938,10 +946,6 @@ class Response2DConfig:
         if self.mode not in ("nesting", "lindhard"):
             raise ResponseError(
                 f"Invalid response mode {self.mode!r}; expected 'nesting' or 'lindhard'."
-            )
-        if self.hr_path is not None and self.input_bxsf_path is not None:
-            raise ResponseError(
-                "Options --hr and --in-bxsf/--input-bxsf are mutually exclusive; provide only one."
             )
         if (
             require_source
@@ -1246,23 +1250,7 @@ class Response2DWorkflow:
         self.result: Response2DResult | None = None
         self._fermi3d_params: tuple[tuple[int, int, int], bool | None, bool] | None = None
 
-        if self.fermi3d_result is not None:
-            self.logger.info(
-                "Using precomputed Fermi3DResult (%dx%dx%d grid, %d bands).",
-                *self.fermi3d_result.grid,
-                self.fermi3d_result.energies.shape[3],
-            )
-        elif self.config.input_bxsf_path is not None:
-            try:
-                self.fermi3d_result = read_bxsf(
-                    self.config.input_bxsf_path,
-                    verbosity=self.config.verbosity,
-                    logger=self.logger,
-                )
-            except Fermi3DError as exc:
-                raise ResponseError(str(exc)) from exc
-        elif self.hr is None:
-            assert self.config.hr_path is not None
+        if self.hr is None and self.config.hr_path is not None and not self._precomputed_fermi3d:
             spinors = (
                 self.config.spin_metadata.spinors
                 if self.config.spin_metadata is not None
@@ -1281,6 +1269,31 @@ class Response2DWorkflow:
                 verbosity=self.config.verbosity,
                 logger=self.logger,
             )
+
+        if self.fermi3d_result is not None:
+            self.logger.info(
+                "Using precomputed Fermi3DResult (%dx%dx%d grid, %d bands).",
+                *self.fermi3d_result.grid,
+                self.fermi3d_result.energies.shape[3],
+            )
+        elif self.config.input_bxsf_path is not None:
+            try:
+                self.fermi3d_result = read_bxsf(
+                    self.config.input_bxsf_path,
+                    verbosity=self.config.verbosity,
+                    logger=self.logger,
+                )
+                validate_bxsf_consistency(
+                    self.fermi3d_result,
+                    bxsf_path=self.config.input_bxsf_path,
+                    hr=self.hr,
+                    wout=self.config.wout,
+                    expected_grid=self.config.grid if self.config.grid_explicit else None,
+                    expected_fermi_energy=self.config.fermi_energy,
+                    logger=self.logger,
+                )
+            except Fermi3DError as exc:
+                raise ResponseError(str(exc)) from exc
 
     def _ensure_fermi3d_result(self) -> Fermi3DResult:
         """Populate or reuse ``self.fermi3d_result`` without unnecessary re-diagonalization."""

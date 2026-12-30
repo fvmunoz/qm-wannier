@@ -2390,6 +2390,7 @@ def render_workflow_script(
     wout: str | Path | None = None,
     hr_path: str | Path | None = None,
     input_bxsf_path: str | Path | None = None,
+    input_fs_path: str | Path | None = None,
     fermi_input: float | str | Path | None = None,
     fermi_energy: float = 0.0,
     fermi_energy_known: bool = True,
@@ -2411,9 +2412,12 @@ def render_workflow_script(
     fermi_velocity: bool = False,
     # fermi3D-specific options
     grid3d: tuple[int, int, int] = (31, 31, 31),
+    refine: tuple[int, int, int] = (0, 0, 0),
+    shell_window: float = 0.15,
     elev: float = 30.0,
     azim: float = -60.0,
     bxsf_path: str | Path | None = None,
+    out_fs_path: str | Path | None = None,
     all_bands: bool = False,
     no_plot: bool = False,
     tr_symm: bool | None = None,
@@ -2451,6 +2455,7 @@ def render_workflow_script(
     wout_lit = repr(str(wout)) if wout is not None else "None"
     hr_lit = f"Path({str(hr_path)!r})" if hr_path is not None else "None"
     in_bxsf_lit = f"Path({str(input_bxsf_path)!r})" if input_bxsf_path is not None else "None"
+    in_fs_lit = f"Path({str(input_fs_path)!r})" if input_fs_path is not None else "None"
     fermi_in_lit = _format_fermi_input_literal(fermi_input)
     fermi_comment = _format_fermi_source_comment(fermi_input, fermi_energy_known)
     wf_lit = repr([int(i) for i in wf]) if wf is not None else "None"
@@ -2582,6 +2587,7 @@ fig, ax = wf_f2d.plot(
             "# shift E_F, toggle --bz, or adjust camera angles without re-diagonalizing.\n"
         )
         grid3d_lit = repr((int(grid3d[0]), int(grid3d[1]), int(grid3d[2])))
+        refine_lit = repr((int(refine[0]), int(refine[1]), int(refine[2])))
         default_fig_name = "fermi3d.png"
         example_tweaks = (
             '#   ax.set_title("Custom 3D Fermi surface", fontsize=14)\n'
@@ -2592,22 +2598,36 @@ fig, ax = wf_f2d.plot(
         if bxsf_path is not None:
             bxsf_lit = repr(str(bxsf_path))
             bxsf_block = (
-                f"\n# Export XCrySDen / Wannier90 .bxsf file (for XCrySDen, FermiSurfer, IFermi, ...)\n"
+                f"\n# Export coarse 3D grid to XCrySDen / Wannier90 .bxsf format\n"
                 f"wf_f3d.export_bxsf(\n"
                 f"    {bxsf_lit},\n"
                 f"    fermi_energy={float(fermi_energy)!r},  # {fermi_comment}\n"
                 f"    only_crossing={not bool(all_bands)!r},  # Set False to write all num_wann bands\n"
                 f")\n"
             )
-        else:
+        elif input_fs_path is None:
             bxsf_block = (
-                "\n# Optional: export to XCrySDen / FermiSurfer .bxsf format without re-running:\n"
+                "\n# Optional: export coarse 3D grid to XCrySDen / FermiSurfer .bxsf:\n"
                 f"# wf_f3d.export_bxsf('fermi3d.bxsf', fermi_energy={float(fermi_energy)!r}, only_crossing=True)\n"
+            )
+
+        out_fs_block = ""
+        if out_fs_path is not None:
+            out_fs_lit = repr(str(out_fs_path))
+            out_fs_block = (
+                f"\n# Save the sparse refined Fermi3DShell to compressed .npz\n"
+                f"wf_f3d.save_shell({out_fs_lit})\n"
+            )
+        elif refine[0] >= 1 or input_fs_path is not None:
+            out_fs_block = (
+                "\n# Optional: save the sparse refined Fermi3DShell to .npz for fast reuse:\n"
+                "# wf_f3d.save_shell('fermi3d_shell.npz')\n"
             )
 
         plot_call = f"""# 5. Build the 3D Fermi-surface figure (returned as Matplotlib `fig, ax` for fine-tuning)
 #    Tip: You can shift `fermi_energy`, change `bz` / `gamma_centered`, or adjust `elev`/`azim`
-#    without re-diagonalizing. Access extracted triangle meshes via `wf_f3d.result.meshes`.
+#    without re-diagonalizing. Access extracted triangle meshes via `wf_f3d.shell.meshes` (refined)
+#    or `wf_f3d.result.meshes` (coarse).
 fig, ax = wf_f3d.plot(
     wf={wf_lit},  # 1-based Wannier indices (e.g. [30, 46, 48] or "1-6"); mutually exclusive with fermi_velocity=True
     fermi_velocity={bool(fermi_velocity)!r},  # True: color sheets by |grad_k E| (eV*Ang); mutually exclusive with `wf`
@@ -2624,10 +2644,10 @@ fig, ax = wf_f3d.plot(
         if no_plot:
             plot_call = (
                 "# 5. Plotting was skipped (--no-plot). Uncomment below to plot with Matplotlib 3D:\n"
-                + "".join(f"# {line}\n" for line in plot_call.splitlines()[3:])
+                + "".join(f"# {line}\n" for line in plot_call.splitlines()[4:])
             )
 
-        workflow_block = f"""# 3. Configure the tight-binding Hamiltonian or precomputed .bxsf input
+        workflow_block = f"""# 3. Configure the tight-binding Hamiltonian, .bxsf, or .npz refined shell input
 #    Note: Passing `wf_raw` or `fermi_velocity=True` here computes weights/velocities on the fly
 #    during `run()` without keeping full 3D eigenvectors in RAM.
 config = Fermi3DConfig(
@@ -2635,6 +2655,7 @@ config = Fermi3DConfig(
     spin_metadata=spin_meta,
     hr_path={hr_lit},
     input_bxsf_path={in_bxsf_lit},
+    input_fs_path={in_fs_lit},
     fermi_energy=fermi_energy,
     wf_raw={wf_lit},
     fermi_velocity={bool(fermi_velocity)!r},
@@ -2642,16 +2663,18 @@ config = Fermi3DConfig(
     verbosity={int(verbosity)!r},
 )
 
-# 4. Set up the workflow and diagonalize H(k) on the 3D periodic reciprocal mesh (or load .bxsf)
-#    (Heavy step: only re-run this if you change `grid`.)
+# 4. Set up the workflow and diagonalize H(k) on the 3D mesh (or load .bxsf / .npz)
+#    Set refine=(N, N, N) (N >= 1) to build a sparse fine-voxel shell around E_F.
 wf_f3d = Fermi3DWorkflow(config, logger=logger)
 wf_f3d.run(
-    grid={grid3d_lit},  # 3D k-mesh resolution (nx, ny, nz)
+    grid={grid3d_lit},  # Coarse 3D k-mesh resolution (nx, ny, nz)
+    refine={refine_lit},  # (0, 0, 0) = disabled; (N, N, N) with N >= 1 = sparse active-voxel refinement
+    shell_window={float(shell_window)!r},  # Energy half-window (eV) around E_F for active-voxel selection
     keep_eigenvectors=False,  # Keep False to save RAM on 3D grids; set True to re-project wf/velocity in plot()
     tr_symm={tr_symm!r},  # None = auto-detect time-reversal symmetry (2x speedup); True/False to override
     use_sym={bool(use_sym)!r},  # True = apply easy crystal symmetries via spglib; False = disable crystal symmetries (--no-sym)
 )
-{bxsf_block}
+{bxsf_block}{out_fs_block}
 {plot_call}"""
     elif command in ("nesting1D", "lindhard1D"):
         is_nesting = command == "nesting1D"
@@ -2882,6 +2905,7 @@ def write_workflow_script(
     wout: str | Path | None = None,
     hr_path: str | Path | None = None,
     input_bxsf_path: str | Path | None = None,
+    input_fs_path: str | Path | None = None,
     fermi_input: float | str | Path | None = None,
     fermi_energy: float = 0.0,
     fermi_energy_known: bool = True,
@@ -2900,9 +2924,12 @@ def write_workflow_script(
     grid: tuple[int, int] = (61, 61),
     fermi_velocity: bool = False,
     grid3d: tuple[int, int, int] = (31, 31, 31),
+    refine: tuple[int, int, int] = (0, 0, 0),
+    shell_window: float = 0.15,
     elev: float = 30.0,
     azim: float = -60.0,
     bxsf_path: str | Path | None = None,
+    out_fs_path: str | Path | None = None,
     all_bands: bool = False,
     no_plot: bool = False,
     tr_symm: bool | None = None,
@@ -2927,6 +2954,7 @@ def write_workflow_script(
         wout=wout,
         hr_path=hr_path,
         input_bxsf_path=input_bxsf_path,
+        input_fs_path=input_fs_path,
         fermi_input=fermi_input,
         fermi_energy=fermi_energy,
         fermi_energy_known=fermi_energy_known,
@@ -2945,9 +2973,12 @@ def write_workflow_script(
         grid=grid,
         fermi_velocity=fermi_velocity,
         grid3d=grid3d,
+        refine=refine,
+        shell_window=shell_window,
         elev=elev,
         azim=azim,
         bxsf_path=bxsf_path,
+        out_fs_path=out_fs_path,
         all_bands=all_bands,
         no_plot=no_plot,
         tr_symm=tr_symm,

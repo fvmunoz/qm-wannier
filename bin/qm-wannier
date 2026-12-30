@@ -177,8 +177,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     config.bxsf_path,
                     only_crossing=not config.all_bands,
                 )
+            if config.out_fs_path is not None:
+                wf_f3d.save_shell(config.out_fs_path)
             if not args.no_code and (
-                config.hr_path is not None or config.input_bxsf_path is not None
+                config.hr_path is not None
+                or config.input_bxsf_path is not None
+                or config.input_fs_path is not None
             ):
                 f3d_clim = (
                     config.color_limits
@@ -189,25 +193,39 @@ def main(argv: Sequence[str] | None = None) -> int:
                         else None
                     )
                 )
+                ef_known_f3d = getattr(result, "fermi_energy_known", True)
+                script_grid3d = (
+                    wf_f3d.result.grid
+                    if wf_f3d.result is not None
+                    else (
+                        wf_f3d.shell.coarse_grid
+                        if wf_f3d.shell is not None
+                        else config.grid
+                    )
+                )
                 write_workflow_script(
                     "fermi3D",
                     wout=wout_for_script,
                     hr_path=config.hr_path,
                     input_bxsf_path=config.input_bxsf_path,
+                    input_fs_path=config.input_fs_path,
                     fermi_input=args.fermi_raw,
                     fermi_energy=result.fermi_energy,
-                    fermi_energy_known=result.fermi_energy_known,
+                    fermi_energy_known=ef_known_f3d,
                     strict=args.strict,
                     spinors=args.spinors_override,
                     spin_order=args.spin_order,
                     divide_by_degeneracy=config.divide_by_degeneracy,
                     verbosity=args.verbosity,
-                    grid3d=config.grid,
+                    grid3d=script_grid3d,
+                    refine=config.refine_tuple,
+                    shell_window=config.shell_window,
                     gamma_centered=config.gamma_centered,
                     bz=config.bz,
                     elev=config.elev if config.elev is not None else DEFAULT_ELEV,
                     azim=config.azim if config.azim is not None else DEFAULT_AZIM,
                     bxsf_path=config.bxsf_path,
+                    out_fs_path=config.out_fs_path,
                     all_bands=config.all_bands,
                     no_plot=config.no_plot,
                     tr_symm=config.tr_symm,

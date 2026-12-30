@@ -68,6 +68,15 @@ DEFAULT_ELEV: float = 30.0
 DEFAULT_AZIM: float = -60.0
 """Default 3D Matplotlib azimuth angle (degrees) for ``Axes3D.view_init``."""
 
+DEFAULT_SHELL_WINDOW: float = 0.15
+"""Default energy shell half-window (in **eV**) around :math:`E_F` for ``--refine``."""
+
+DEFAULT_SHELL_FERMI_TOL: float = 1e-4
+"""Default Fermi-energy consistency tolerance (in **eV**) when loading a ``.npz`` shell."""
+
+SHELL_FORMAT_VERSION: int = 1
+"""Schema version stored inside ``.npz`` refined Fermi-surface files."""
+
 _UNSET: Any = object()
 
 # Kuhn 6-tetrahedra decomposition of the unit cube [0, 1]^3.
@@ -135,6 +144,36 @@ class Fermi3DError(Exception):
     """Raised on invalid ``fermi3D`` configuration, geometry, or workflow inputs."""
 
 
+def _normalize_refine_spec(
+    refine: int | Sequence[int] | None,
+) -> tuple[int, int, int]:
+    """Normalize ``refine`` into ``(sx, sy, sz)`` where ``(0, 0, 0)`` means disabled."""
+    if refine is None:
+        return (0, 0, 0)
+    if isinstance(refine, (int, np.integer)) and not isinstance(refine, bool):
+        val = int(refine)
+        if val < 0:
+            raise Fermi3DError(f"Invalid --refine ({val}): must be >= 0.")
+        return (val, val, val)
+    vals = [int(v) for v in refine]
+    if len(vals) == 1:
+        val = vals[0]
+        if val < 0:
+            raise Fermi3DError(f"Invalid --refine ({val}): must be >= 0.")
+        return (val, val, val)
+    if len(vals) == 3:
+        if all(v == 0 for v in vals):
+            return (0, 0, 0)
+        if any(v < 1 for v in vals):
+            raise Fermi3DError(
+                f"Invalid --refine {tuple(vals)}: either 0 (disabled) or all three factors >= 1."
+            )
+        return (vals[0], vals[1], vals[2])
+    raise Fermi3DError(
+        f"Invalid --refine {refine!r}: expected 1 integer N or 3 integers SX SY SZ."
+    )
+
+
 @dataclass
 class Fermi3DConfig:
     """Validated configuration for the ``fermi3D`` calculation, export, and plotting workflow."""
@@ -143,7 +182,11 @@ class Fermi3DConfig:
     spin_metadata: SpinMetadata | None = None
     hr_path: Path | None = None
     input_bxsf_path: Path | None = None
+    input_fs_path: Path | None = None
     grid: tuple[int, int, int] = DEFAULT_FERMI3D_GRID
+    grid_explicit: bool = False
+    refine: tuple[int, int, int] | int = (0, 0, 0)
+    shell_window: float = DEFAULT_SHELL_WINDOW
     gamma_centered: bool = False
     bz: bool = False
     fermi_energy: float | None = None
@@ -156,6 +199,7 @@ class Fermi3DConfig:
     azim: float | None = None
     savefig: Path | None = None
     bxsf_path: Path | None = None
+    out_fs_path: Path | None = None
     all_bands: bool = False
     no_plot: bool = False
     tr_symm: bool | None = None
@@ -167,6 +211,16 @@ class Fermi3DConfig:
         self.validate()
 
     @property
+    def refine_tuple(self) -> tuple[int, int, int]:
+        """Normalized 3-tuple ``(sx, sy, sz)`` where ``(0, 0, 0)`` means disabled."""
+        return _normalize_refine_spec(self.refine)
+
+    @property
+    def refine_enabled(self) -> bool:
+        """Return ``True`` when sparse active-voxel refinement is enabled (``refine >= 1``)."""
+        return self.refine_tuple[0] >= 1
+
+    @property
     def wf_indices_0based(self) -> tuple[int, ...] | None:
         """Return 0-based Python Wannier indices corresponding to ``wf_indices_1based``."""
         if self.wf_indices_1based is None:
@@ -174,19 +228,55 @@ class Fermi3DConfig:
         return tuple(idx - 1 for idx in self.wf_indices_1based)
 
     def validate(self) -> None:
-        """Validate grid dimensions, Wannier indices, color limits, and options."""
-        if self.hr_path is not None and self.input_bxsf_path is not None:
+        """Validate grid dimensions, refinement, Wannier indices, color limits, and options."""
+        if self.input_fs_path is not None and (
+            self.hr_path is not None or self.input_bxsf_path is not None
+        ):
             raise Fermi3DError(
-                "Options --hr and --in-bxsf/--input-bxsf are mutually exclusive; provide only one."
+                "Option --in-fs/--input-fs cannot be combined with --hr or --in-bxsf."
             )
-        if self.hr_path is None and self.input_bxsf_path is None:
+        if (
+            self.hr_path is None
+            and self.input_bxsf_path is None
+            and self.input_fs_path is None
+        ):
             raise Fermi3DError(
-                "One of --hr (seedname_hr.dat) or --in-bxsf (.bxsf) must be provided for fermi3D."
+                "One of --hr (seedname_hr.dat), --in-bxsf (.bxsf), or --in-fs (.npz) "
+                "must be provided for fermi3D."
             )
-        if self.input_bxsf_path is not None and (self.wf_raw is not None or self.fermi_velocity):
+
+        self.refine = _normalize_refine_spec(self.refine)
+        if self.shell_window < 0.0:
             raise Fermi3DError(
-                "Options --wf and --velocity require a tight-binding Hamiltonian (--hr) "
-                "and cannot be computed from a .bxsf energy grid alone."
+                f"Invalid --shell-window ({self.shell_window} eV): must be >= 0.0."
+            )
+
+        if (
+            self.input_bxsf_path is not None
+            and self.hr_path is None
+            and any(s > 1 for s in self.refine)
+        ):
+            raise Fermi3DError(
+                f"--refine {self.refine} (> 1) requires a tight-binding Hamiltonian (--hr) "
+                "to evaluate H(k) on fine sub-voxels; --in-bxsf without --hr only supports --refine 0 or 1."
+            )
+        if self.input_fs_path is not None and self.bxsf_path is not None:
+            raise Fermi3DError(
+                "Cannot export --bxsf when loading a sparse --in-fs (.npz) shell; "
+                ".bxsf export always uses a full coarse 3D grid (--hr or --in-bxsf)."
+            )
+        if self.out_fs_path is not None and not self.refine_enabled and self.input_fs_path is None:
+            raise Fermi3DError(
+                "--out-fs requires --refine N (with N >= 1) to construct the sparse voxel shell."
+            )
+        if (
+            self.input_bxsf_path is not None
+            and (self.wf_raw is not None or self.fermi_velocity)
+            and not (self.hr_path is not None and any(s > 1 for s in self.refine))
+        ):
+            raise Fermi3DError(
+                "Options --wf and --velocity require diagonalizing --hr (either without --in-bxsf, "
+                "or combined with --hr --refine N with N >= 2)."
             )
 
         if len(self.grid) != 3:
@@ -269,6 +359,108 @@ class FermiSurfaceMesh:
 
 
 @dataclass
+class Fermi3DShell:
+    """Sparse fine-voxel 3D Fermi-surface shell refined around ``fermi_energy``.
+
+    Stores only active fine voxels and active bands in an energy shell around
+    :math:`E_F`, avoiding dense :math:`N_x \\times N_y \\times N_z \\times N_W`
+    storage while remaining directly usable for high-resolution 3D Fermi-surface
+    plotting and future FFT-based nesting calculations.
+
+    Attributes:
+        coarse_grid: Guiding coarse 3D mesh ``(nx, ny, nz)``.
+        refine: Integer subdivision factors ``(sx, sy, sz)`` (all ``>= 1``).
+        fine_grid: Effective fine 3D mesh ``(Nx, Ny, Nz) = (nx*sx, ny*sy, nz*sz)``.
+        fermi_energy: Fermi energy in **eV** used to select active voxels.
+        shell_window: Energy shell half-window in **eV** around ``fermi_energy``.
+        band_indices: Sorted 0-based active band indices, shape ``(N_b,)``.
+        num_wann: Total Wannier/band manifold size of the originating system.
+        active_voxels: Fine voxel origins ``(ix, iy, iz)`` in ``[0, Nx) x [0, Ny) x [0, Nz)``,
+            shape ``(N_vox, 3)``, dtype ``int64``.
+        active_point_indices: Sorted unique flat fine-grid corner indices
+            ``(ix * Ny + iy) * Nz + iz``, shape ``(N_pts,)``, dtype ``int64``.
+        energies: Raw unshifted band energies at ``active_point_indices`` in **eV**,
+            shape ``(N_pts, N_b)``, dtype ``float64``.
+        weights: Optional Wannier weights at ``active_point_indices``, shape ``(N_pts, N_b)``.
+        wf_indices_0based: Optional 0-based Wannier indices for ``weights``.
+        fermi_velocity: Optional :math:`|\\nabla_{\\mathbf{k}} E|` in **eV·Å**,
+            shape ``(N_pts, N_b)``.
+        lattice_vectors: Real-space lattice vectors (rows in **Å**), shape ``(3, 3)``,
+            stored for ``.npz`` system-consistency verification.
+        recip_vectors: Reciprocal lattice vectors (rows in **Å^-1**), shape ``(3, 3)``.
+        atom_symbols: Atomic species symbols in unit-cell order (consistency fingerprint).
+        atom_frac_coords: Atomic fractional coordinates, shape ``(N_atoms, 3)``.
+        spinors: Spinor/SOC flag of the originating system (consistency fingerprint).
+        source_hr: Optional originating ``_hr.dat`` path string.
+        source_wout: Optional originating ``.wout`` path string.
+        bz_polyhedron: Optional cached 3D 1st Brillouin zone polyhedron.
+        meshes: Cached extracted :class:`FermiSurfaceMesh` dict keyed by 0-based band index.
+    """
+
+    coarse_grid: tuple[int, int, int]
+    refine: tuple[int, int, int]
+    fine_grid: tuple[int, int, int]
+    fermi_energy: float
+    shell_window: float
+    band_indices: np.ndarray
+    num_wann: int
+    active_voxels: np.ndarray
+    active_point_indices: np.ndarray
+    energies: np.ndarray
+    weights: np.ndarray | None = None
+    wf_indices_0based: tuple[int, ...] | None = None
+    fermi_velocity: np.ndarray | None = None
+    lattice_vectors: np.ndarray | None = None
+    recip_vectors: np.ndarray | None = None
+    atom_symbols: tuple[str, ...] = ()
+    atom_frac_coords: np.ndarray | None = None
+    spinors: bool | None = None
+    source_hr: str | None = None
+    source_wout: str | None = None
+    bz_polyhedron: BZPolyhedron3D | None = None
+    meshes: dict[int, FermiSurfaceMesh] = field(default_factory=dict)
+
+    @property
+    def n_voxels_total(self) -> int:
+        """Total voxels in the effective fine grid."""
+        return self.fine_grid[0] * self.fine_grid[1] * self.fine_grid[2]
+
+    @property
+    def n_voxels_active(self) -> int:
+        """Number of stored active fine voxels."""
+        return int(self.active_voxels.shape[0])
+
+    @property
+    def n_points_active(self) -> int:
+        """Number of unique fine k-points stored in the shell."""
+        return int(self.active_point_indices.size)
+
+    @property
+    def active_fraction(self) -> float:
+        """Fraction of the fine 3D BZ occupied by active voxels."""
+        tot = self.n_voxels_total
+        return float(self.n_voxels_active) / float(tot) if tot > 0 else 0.0
+
+    def shifted_energies(self, fermi_energy: float | None = None) -> np.ndarray:
+        """Return derived shifted energies ``E - E_F`` without mutating ``energies``."""
+        ef = self.fermi_energy if fermi_energy is None else float(fermi_energy)
+        return self.energies - ef
+
+    def crossing_bands(self, fermi_energy: float | None = None) -> list[int]:
+        """Return 0-based original band indices whose stored shell energies cross ``fermi_energy``."""
+        if self.energies.size == 0:
+            return []
+        e_rel = self.shifted_energies(fermi_energy)
+        b_min = np.min(e_rel, axis=0)
+        b_max = np.max(e_rel, axis=0)
+        return [
+            int(self.band_indices[i])
+            for i in range(self.band_indices.size)
+            if b_min[i] <= 0.0 <= b_max[i]
+        ]
+
+
+@dataclass
 class Fermi3DResult:
     """Calculated 3D tight-binding band structure on a uniform periodic reciprocal mesh.
 
@@ -311,6 +503,8 @@ class Fermi3DResult:
     meshes: dict[int, FermiSurfaceMesh] = field(default_factory=dict)
     symmetry: Symmetry | None = None
     recip_vectors: np.ndarray | None = None
+    bxsf_origin: np.ndarray | None = None
+    shell: Fermi3DShell | None = None
 
     @property
     def grid(self) -> tuple[int, int, int]:
@@ -603,55 +797,34 @@ def _clip_triangles_halfspace(
     return merged_t, merged_s
 
 
-def _marching_tetrahedra_unit_cell(
-    e_rel_3d: np.ndarray,
-    scalar_3d: np.ndarray | None = None,
+def _marching_tetrahedra_from_active_voxels(
+    active: np.ndarray,
+    act_e: np.ndarray,
+    grid_shape: tuple[int, int, int],
+    act_sc: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None]:
-    """Extract oriented isosurface triangles at ``e_rel_3d == 0`` on periodic ``[0, 1]^3``.
+    """Run vectorized 6-tet Kuhn Marching Tetrahedra on active voxels only.
 
     Args:
-        e_rel_3d: Shifted band energies ``E - E_F`` on ``[0, 1)^3``, shape ``(nx, ny, nz)``.
-        scalar_3d: Optional scalar field on ``[0, 1)^3``, shape ``(nx, ny, nz)``.
+        active: Integer voxel origins ``(ix, iy, iz)``, shape ``(N_act, 3)``.
+        act_e: Shifted energies ``E - E_F`` at the 8 voxel corners, shape ``(N_act, 8)``.
+        grid_shape: Periodic mesh dimensions ``(nx, ny, nz)``.
+        act_sc: Optional scalar values at the 8 voxel corners, shape ``(N_act, 8)``.
 
     Returns:
         ``(tris_frac, tri_scalars)`` where ``tris_frac`` has shape ``(M, 3, 3)`` in
         fractional ``[0, 1]^3`` and ``tri_scalars`` has shape ``(M, 3)`` or ``None``.
     """
-    nx, ny, nz = e_rel_3d.shape
-    if float(np.min(e_rel_3d)) > 0.0 or float(np.max(e_rel_3d)) < 0.0:
-        empty_t = np.empty((0, 3, 3), dtype=np.float64)
-        empty_s = np.empty((0, 3), dtype=np.float64) if scalar_3d is not None else None
-        return empty_t, empty_s
-
-    # Wrap periodic endpoints to (nx+1, ny+1, nz+1) covering [0, 1]^3 seamlessly.
-    e_pad = _pad_periodic_3d(e_rel_3d)
-    # Deterministic infinitesimal perturbation prevents exact zero-vertex degeneracies.
-    e_pad = np.where(e_pad == 0.0, 1e-14, e_pad)
-    s_pad = _pad_periodic_3d(scalar_3d) if scalar_3d is not None else None
-
-    # Gather all 8 corner values per voxel: shape (nx, ny, nz, 8).
-    corners_e = np.empty((nx, ny, nz, 8), dtype=np.float64)
-    for c, (dx, dy, dz) in enumerate(_CUBE_CORNER_OFFSETS):
-        corners_e[..., c] = e_pad[dx : dx + nx, dy : dy + ny, dz : dz + nz]
-
-    # Quick voxel-level culling: only voxels that straddle zero can emit triangles.
-    v_min = np.min(corners_e, axis=-1)
-    v_max = np.max(corners_e, axis=-1)
-    active = np.argwhere((v_min <= 0.0) & (v_max >= 0.0))  # (N_act, 3)
     if active.shape[0] == 0:
         empty_t = np.empty((0, 3, 3), dtype=np.float64)
-        empty_s = np.empty((0, 3), dtype=np.float64) if scalar_3d is not None else None
+        empty_s = np.empty((0, 3), dtype=np.float64) if act_sc is not None else None
         return empty_t, empty_s
 
-    ix = active[:, 0]
-    iy = active[:, 1]
-    iz = active[:, 2]
+    nx, ny, nz = grid_shape
+    # Deterministic infinitesimal perturbation prevents exact zero-vertex degeneracies.
+    act_e_nz = np.where(act_e == 0.0, 1e-14, act_e)
+    tet_e = act_e_nz[:, _KUHN_TETS].reshape(-1, 4)
 
-    # Active voxel corner energies: (N_act, 8) -> expand to 6 Kuhn tets: (N_act*6, 4).
-    act_e = corners_e[ix, iy, iz]  # (N_act, 8)
-    tet_e = act_e[:, _KUHN_TETS].reshape(-1, 4)
-
-    # Active tetrahedron fractional coordinates: (N_act*6, 4, 3).
     scale = np.array([1.0 / nx, 1.0 / ny, 1.0 / nz], dtype=np.float64)
     tet_offsets = _CUBE_CORNER_OFFSETS[_KUHN_TETS]  # (6, 4, 3)
     tet_coords = (
@@ -659,10 +832,7 @@ def _marching_tetrahedra_unit_cell(
     ).reshape(-1, 4, 3) * scale
 
     tet_sc: np.ndarray | None = None
-    if s_pad is not None:
-        act_sc = np.empty((active.shape[0], 8), dtype=np.float64)
-        for c, (dx, dy, dz) in enumerate(_CUBE_CORNER_OFFSETS):
-            act_sc[:, c] = s_pad[ix + dx, iy + dy, iz + dz]
+    if act_sc is not None:
         tet_sc = act_sc[:, _KUHN_TETS].reshape(-1, 4)
 
     pos_bits = tet_e > 0.0
@@ -759,12 +929,98 @@ def _marching_tetrahedra_unit_cell(
 
     if not out_tris:
         empty_t = np.empty((0, 3, 3), dtype=np.float64)
-        empty_s = np.empty((0, 3), dtype=np.float64) if scalar_3d is not None else None
+        empty_s = np.empty((0, 3), dtype=np.float64) if act_sc is not None else None
         return empty_t, empty_s
 
     all_tris = np.concatenate(out_tris, axis=0)
-    all_sc = np.concatenate(out_sc, axis=0) if scalar_3d is not None else None
+    all_sc = np.concatenate(out_sc, axis=0) if act_sc is not None else None
     return all_tris, all_sc
+
+
+def _marching_tetrahedra_unit_cell(
+    e_rel_3d: np.ndarray,
+    scalar_3d: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Extract oriented isosurface triangles at ``e_rel_3d == 0`` on periodic ``[0, 1]^3``."""
+    nx, ny, nz = e_rel_3d.shape
+    if float(np.min(e_rel_3d)) > 0.0 or float(np.max(e_rel_3d)) < 0.0:
+        empty_t = np.empty((0, 3, 3), dtype=np.float64)
+        empty_s = np.empty((0, 3), dtype=np.float64) if scalar_3d is not None else None
+        return empty_t, empty_s
+
+    e_pad = _pad_periodic_3d(e_rel_3d)
+    s_pad = _pad_periodic_3d(scalar_3d) if scalar_3d is not None else None
+
+    corners_e = np.empty((nx, ny, nz, 8), dtype=np.float64)
+    for c, (dx, dy, dz) in enumerate(_CUBE_CORNER_OFFSETS):
+        corners_e[..., c] = e_pad[dx : dx + nx, dy : dy + ny, dz : dz + nz]
+
+    v_min = np.min(corners_e, axis=-1)
+    v_max = np.max(corners_e, axis=-1)
+    active = np.argwhere((v_min <= 0.0) & (v_max >= 0.0))  # (N_act, 3)
+    if active.shape[0] == 0:
+        empty_t = np.empty((0, 3, 3), dtype=np.float64)
+        empty_s = np.empty((0, 3), dtype=np.float64) if scalar_3d is not None else None
+        return empty_t, empty_s
+
+    ix, iy, iz = active[:, 0], active[:, 1], active[:, 2]
+    act_e = corners_e[ix, iy, iz]
+    act_sc: np.ndarray | None = None
+    if s_pad is not None:
+        act_sc = np.empty((active.shape[0], 8), dtype=np.float64)
+        for c, (dx, dy, dz) in enumerate(_CUBE_CORNER_OFFSETS):
+            act_sc[:, c] = s_pad[ix + dx, iy + dy, iz + dz]
+
+    return _marching_tetrahedra_from_active_voxels(active, act_e, (nx, ny, nz), act_sc=act_sc)
+
+
+def _marching_tetrahedra_sparse_shell(
+    shell: Fermi3DShell,
+    band_col: int,
+    *,
+    fermi_energy: float | None = None,
+    scalar_col: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Extract oriented isosurface triangles directly from a sparse :class:`Fermi3DShell`."""
+    if shell.n_voxels_active == 0 or shell.n_points_active == 0:
+        empty_t = np.empty((0, 3, 3), dtype=np.float64)
+        empty_s = np.empty((0, 3), dtype=np.float64) if scalar_col is not None else None
+        return empty_t, empty_s
+
+    ef = shell.fermi_energy if fermi_energy is None else float(fermi_energy)
+    e_rel = shell.energies[:, band_col] - ef
+    if float(np.min(e_rel)) > 0.0 or float(np.max(e_rel)) < 0.0:
+        empty_t = np.empty((0, 3, 3), dtype=np.float64)
+        empty_s = np.empty((0, 3), dtype=np.float64) if scalar_col is not None else None
+        return empty_t, empty_s
+
+    nx, ny, nz = shell.fine_grid
+    vox = shell.active_voxels
+    ix = vox[:, 0 : 1] + _CUBE_CORNER_OFFSETS[np.newaxis, :, 0]
+    iy = vox[:, 1 : 2] + _CUBE_CORNER_OFFSETS[np.newaxis, :, 1]
+    iz = vox[:, 2 : 3] + _CUBE_CORNER_OFFSETS[np.newaxis, :, 2]
+    corner_flat = ((ix % nx) * ny + (iy % ny)) * nz + (iz % nz)  # (N_vox, 8)
+
+    pos = np.searchsorted(shell.active_point_indices, corner_flat)
+    if np.any(pos >= shell.n_points_active) or not np.array_equal(
+        shell.active_point_indices[pos], corner_flat
+    ):
+        raise Fermi3DError(
+            "Corrupted Fermi3DShell: one or more active voxel corners are missing "
+            "from active_point_indices."
+        )
+
+    corners_e = e_rel[pos]  # (N_vox, 8)
+    straddle = (np.min(corners_e, axis=1) <= 0.0) & (np.max(corners_e, axis=1) >= 0.0)
+    if not np.any(straddle):
+        empty_t = np.empty((0, 3, 3), dtype=np.float64)
+        empty_s = np.empty((0, 3), dtype=np.float64) if scalar_col is not None else None
+        return empty_t, empty_s
+
+    act_vox = vox[straddle]
+    act_e = corners_e[straddle]
+    act_sc = scalar_col[pos[straddle]] if scalar_col is not None else None
+    return _marching_tetrahedra_from_active_voxels(act_vox, act_e, (nx, ny, nz), act_sc=act_sc)
 
 
 def _triangles_to_indexed_mesh(
@@ -810,23 +1066,17 @@ def _triangles_to_indexed_mesh(
     )
 
 
-def extract_isosurface_mesh(
-    e_rel_3d: np.ndarray,
+def _clip_and_index_unit_cell_triangles(
+    tris_frac: np.ndarray,
+    tri_sc: np.ndarray | None,
     *,
     band_index: int,
-    scalar_3d: np.ndarray | None = None,
     bz: bool = False,
     gamma_centered: bool = False,
     bz_polyhedron: BZPolyhedron3D | None = None,
     lattice_vectors: np.ndarray | None = None,
 ) -> FermiSurfaceMesh:
-    """Extract the 3D Fermi-surface triangle mesh for one band at ``e_rel_3d == 0``.
-
-    Supports:
-        - ``bz=False, gamma_centered=False``: fractional ``[0, 1]^3`` box
-        - ``bz=False, gamma_centered=True``: fractional ``[-0.5, 0.5]^3`` box
-        - ``bz=True``: Cartesian **Å^-1** tiled and clipped exactly to the 1st BZ
-    """
+    """Tile/clip unit-cell triangles into the 1st BZ or fractional box and index vertices."""
     if bz:
         if bz_polyhedron is None:
             if lattice_vectors is None:
@@ -835,13 +1085,11 @@ def extract_isosurface_mesh(
                 )
             bz_polyhedron = compute_bz_polyhedron(lattice_vectors)
 
-        tris_frac, tri_sc = _marching_tetrahedra_unit_cell(e_rel_3d, scalar_3d=scalar_3d)
         if tris_frac.shape[0] == 0:
             return _triangles_to_indexed_mesh(
                 tris_frac, tri_sc, band_index=band_index, bz=True, gamma_centered=True
             )
 
-        # Determine integer fractional shifts needed for [0, 1]^3 + s to cover the 1st BZ.
         recip = bz_polyhedron.recip_vectors
         recip_inv = np.linalg.inv(recip)
         bz_frac = bz_polyhedron.vertices_cart @ recip_inv
@@ -869,23 +1117,18 @@ def extract_isosurface_mesh(
 
         if not tiled_tris:
             empty_t = np.empty((0, 3, 3), dtype=np.float64)
-            empty_s = np.empty((0, 3), dtype=np.float64) if scalar_3d is not None else None
+            empty_s = np.empty((0, 3), dtype=np.float64) if tri_sc is not None else None
             return _triangles_to_indexed_mesh(
                 empty_t, empty_s, band_index=band_index, bz=True, gamma_centered=True
             )
 
         merged_t = np.concatenate(tiled_tris, axis=0)
-        merged_s = np.concatenate(tiled_sc, axis=0) if scalar_3d is not None else None
+        merged_s = np.concatenate(tiled_sc, axis=0) if tri_sc is not None else None
         return _triangles_to_indexed_mesh(
             merged_t, merged_s, band_index=band_index, bz=True, gamma_centered=True
         )
 
-    # Fractional box: [0, 1]^3 or Gamma-centered [-0.5, 0.5]^3.
     if gamma_centered:
-        nx, ny, nz = e_rel_3d.shape
-        # Shift indices by half a period so fractional coordinates cover [-0.5, 0.5]^3.
-        # Note: for odd grids we roll and clip cleanly against [-0.5, 0.5]^3 via tiling.
-        tris_frac, tri_sc = _marching_tetrahedra_unit_cell(e_rel_3d, scalar_3d=scalar_3d)
         if tris_frac.shape[0] == 0:
             return _triangles_to_indexed_mesh(
                 tris_frac, tri_sc, band_index=band_index, bz=False, gamma_centered=True
@@ -922,20 +1165,71 @@ def extract_isosurface_mesh(
 
         if not tiled_tris:
             empty_t = np.empty((0, 3, 3), dtype=np.float64)
-            empty_s = np.empty((0, 3), dtype=np.float64) if scalar_3d is not None else None
+            empty_s = np.empty((0, 3), dtype=np.float64) if tri_sc is not None else None
             return _triangles_to_indexed_mesh(
                 empty_t, empty_s, band_index=band_index, bz=False, gamma_centered=True
             )
 
         merged_t = np.concatenate(tiled_tris, axis=0)
-        merged_s = np.concatenate(tiled_sc, axis=0) if scalar_3d is not None else None
+        merged_s = np.concatenate(tiled_sc, axis=0) if tri_sc is not None else None
         return _triangles_to_indexed_mesh(
             merged_t, merged_s, band_index=band_index, bz=False, gamma_centered=True
         )
 
-    tris_frac, tri_sc = _marching_tetrahedra_unit_cell(e_rel_3d, scalar_3d=scalar_3d)
     return _triangles_to_indexed_mesh(
         tris_frac, tri_sc, band_index=band_index, bz=False, gamma_centered=False
+    )
+
+
+def extract_isosurface_mesh(
+    e_rel_3d: np.ndarray,
+    *,
+    band_index: int,
+    scalar_3d: np.ndarray | None = None,
+    bz: bool = False,
+    gamma_centered: bool = False,
+    bz_polyhedron: BZPolyhedron3D | None = None,
+    lattice_vectors: np.ndarray | None = None,
+) -> FermiSurfaceMesh:
+    """Extract the 3D Fermi-surface triangle mesh for one band at ``e_rel_3d == 0``."""
+    tris_frac, tri_sc = _marching_tetrahedra_unit_cell(e_rel_3d, scalar_3d=scalar_3d)
+    return _clip_and_index_unit_cell_triangles(
+        tris_frac,
+        tri_sc,
+        band_index=band_index,
+        bz=bz,
+        gamma_centered=gamma_centered,
+        bz_polyhedron=bz_polyhedron,
+        lattice_vectors=lattice_vectors,
+    )
+
+
+def extract_shell_isosurface_mesh(
+    shell: Fermi3DShell,
+    *,
+    band_col: int,
+    fermi_energy: float | None = None,
+    scalar_col: np.ndarray | None = None,
+    bz: bool = False,
+    gamma_centered: bool = False,
+    bz_polyhedron: BZPolyhedron3D | None = None,
+    lattice_vectors: np.ndarray | None = None,
+) -> FermiSurfaceMesh:
+    """Extract the 3D Fermi-surface triangle mesh for one active band from a sparse :class:`Fermi3DShell`."""
+    tris_frac, tri_sc = _marching_tetrahedra_sparse_shell(
+        shell,
+        band_col,
+        fermi_energy=fermi_energy,
+        scalar_col=scalar_col,
+    )
+    return _clip_and_index_unit_cell_triangles(
+        tris_frac,
+        tri_sc,
+        band_index=int(shell.band_indices[band_col]),
+        bz=bz,
+        gamma_centered=gamma_centered,
+        bz_polyhedron=bz_polyhedron,
+        lattice_vectors=lattice_vectors if lattice_vectors is not None else shell.lattice_vectors,
     )
 
 
@@ -1197,6 +1491,7 @@ def read_bxsf(
         fermi_energy=ef,
         fermi_energy_known=ef_known,
         recip_vectors=recip_vectors,
+        bxsf_origin=_origin,
     )
     log.info(
         "Loaded .bxsf summary: %d bands on periodic %dx%dx%d grid (general %dx%dx%d), "
@@ -1214,6 +1509,766 @@ def read_bxsf(
         float(np.max(energies)),
     )
     return result
+
+
+def validate_bxsf_consistency(
+    bxsf_result: Fermi3DResult,
+    *,
+    bxsf_path: str | Path | None = None,
+    hr: HRData | None = None,
+    wout: WoutData | None = None,
+    expected_grid: tuple[int, int, int] | None = None,
+    expected_fermi_energy: float | None = None,
+    recip_tol: float = 1e-3,
+    fermi_tol: float = 1e-4,
+    eig_tol: float = 1e-3,
+    logger: logging.Logger | None = None,
+) -> None:
+    """Validate a loaded ``.bxsf`` :class:`Fermi3DResult` against ``--nk``, ``.wout``, ``-f``, and ``--hr``.
+
+    Checks:
+        1. **Grid dimensions (``--nk``):** If ``expected_grid`` was explicitly supplied and
+           differs from ``bxsf_result.grid``, raises :class:`Fermi3DError`.
+        2. **Reciprocal lattice vectors:** If ``wout`` and ``bxsf_result.recip_vectors`` are
+           both available and differ by more than ``recip_tol`` (**Å^-1**), raises
+           :class:`Fermi3DError`.
+        3. **Fermi energy:** If ``expected_fermi_energy`` (or ``wout.fermi_energy``) differs
+           from ``bxsf_result.fermi_energy`` by more than ``fermi_tol`` (**eV**), logs a
+           ``WARNING`` reporting both values (does not fail, as a shift may be intentional).
+        4. **Origin eigenvalues (vs ``hr``):** Diagonalizes ``hr`` at the ``.bxsf`` origin
+           k-point and compares raw eigenvalues (ignoring ``E_F``) against ``bxsf_result``
+           at index ``(0, 0, 0)``. Raises :class:`Fermi3DError` on any eigenvalue discrepancy
+           ``> eig_tol`` (or if ``.bxsf`` has more bands than ``hr.num_wann``). If ``.bxsf``
+           has fewer bands than ``hr.num_wann`` and every stored band matches a unique
+           eigenvalue of ``hr`` within ``eig_tol``, logs a ``WARNING`` noting that saving
+           the ``.bxsf`` with ``--all-bands`` suppresses the warning at higher cost.
+    """
+    src = str(bxsf_path) if bxsf_path is not None else "<.bxsf>"
+
+    # 1. Explicit --nk / grid consistency
+    if expected_grid is not None and tuple(expected_grid) != bxsf_result.grid:
+        raise Fermi3DError(
+            f"Grid mismatch for {src}: requested --nk {tuple(expected_grid)}, "
+            f"but .bxsf file has periodic grid {bxsf_result.grid}."
+        )
+
+    # 2. Reciprocal lattice vectors consistency
+    if wout is not None and bxsf_result.recip_vectors is not None:
+        if wout.lattice_vectors is not None:
+            wout_recip = 2.0 * np.pi * np.linalg.inv(np.asarray(wout.lattice_vectors, dtype=np.float64)).T
+        elif wout.reciprocal_vectors is not None:
+            wout_recip = np.asarray(wout.reciprocal_vectors, dtype=np.float64)
+        else:
+            wout_recip = None
+        if wout_recip is not None:
+            recip_diff = float(np.max(np.abs(bxsf_result.recip_vectors - wout_recip)))
+            if recip_diff > recip_tol:
+                raise Fermi3DError(
+                    f"Reciprocal lattice mismatch for {src}: max|B_bxsf - B_wout| = "
+                    f"{recip_diff:.3e} Ang^-1 (> tol={recip_tol:.1e} Ang^-1).\n"
+                    f"  .bxsf reciprocal vectors (Ang^-1):\n{bxsf_result.recip_vectors}\n"
+                    f"  .wout reciprocal vectors (Ang^-1):\n{wout_recip}"
+                )
+
+    # 3. Fermi energy comparison (WARNING only, not an error)
+    ref_ef: float | None = expected_fermi_energy
+    ref_label = "provided input"
+    if ref_ef is None and wout is not None and wout.fermi_energy is not None:
+        ref_ef = float(wout.fermi_energy)
+        ref_label = ".wout"
+    if (
+        ref_ef is not None
+        and bxsf_result.fermi_energy_known
+        and abs(float(ref_ef) - bxsf_result.fermi_energy) > fermi_tol
+    ):
+        if logger is not None:
+            logger.warning(
+                "Fermi energy discrepancy for %s: .bxsf has E_F = %.6f eV, while %s has "
+                "E_F = %.6f eV (|diff| = %.3e eV). This may be intentional (e.g. a Fermi shift) "
+                "or a mismatch between inputs.",
+                src,
+                bxsf_result.fermi_energy,
+                ref_label,
+                float(ref_ef),
+                abs(float(ref_ef) - bxsf_result.fermi_energy),
+            )
+
+    # 4. Origin k-point eigenvalue check against _hr.dat
+    if hr is not None:
+        origin_cart = (
+            np.asarray(bxsf_result.bxsf_origin, dtype=np.float64)
+            if bxsf_result.bxsf_origin is not None
+            else np.zeros(3, dtype=np.float64)
+        )
+        if np.allclose(origin_cart, 0.0, atol=1e-12):
+            k_origin_frac = np.zeros((1, 3), dtype=np.float64)
+        elif bxsf_result.recip_vectors is not None:
+            k_origin_frac = (origin_cart @ np.linalg.inv(bxsf_result.recip_vectors)).reshape(1, 3)
+        else:
+            k_origin_frac = origin_cart.reshape(1, 3)
+
+        e_hr = np.sort(solve_hr_kpoints(hr, k_origin_frac)[0][0])  # (num_wann,)
+        e_bxsf = np.sort(bxsf_result.energies[0, 0, 0, :])  # (nb_bxsf,)
+        nb_bxsf = int(e_bxsf.size)
+        nw = int(hr.num_wann)
+
+        if nb_bxsf > nw:
+            raise Fermi3DError(
+                f"Band count mismatch for {src}: .bxsf contains {nb_bxsf} bands, "
+                f"which exceeds _hr.dat num_wann={nw}."
+            )
+
+        if nb_bxsf == nw:
+            max_eig_diff = float(np.max(np.abs(e_bxsf - e_hr)))
+            if max_eig_diff > eig_tol:
+                raise Fermi3DError(
+                    f"Eigenvalue mismatch at .bxsf origin k={np.round(k_origin_frac[0], 5).tolist()} "
+                    f"for {src} vs _hr.dat: max|E_bxsf - E_hr| = {max_eig_diff:.3e} eV "
+                    f"(> tol={eig_tol:.1e} eV). The .bxsf file and _hr.dat appear to belong "
+                    "to different calculations."
+                )
+            if logger is not None:
+                logger.info(
+                    "Verified .bxsf consistency against _hr.dat at origin k=%s "
+                    "(%d/%d bands matched, max|dE|=%.3e eV).",
+                    np.round(k_origin_frac[0], 5).tolist(),
+                    nb_bxsf,
+                    nw,
+                    max_eig_diff,
+                )
+        else:
+            # 1-to-1 unmatched-closest matching preserves degeneracy multiplicities (e.g. Kramers doublets).
+            used = np.zeros(nw, dtype=bool)
+            max_eig_diff = 0.0
+            for val in e_bxsf:
+                avail = np.flatnonzero(~used)
+                diffs = np.abs(e_hr[avail] - val)
+                best_pos = int(np.argmin(diffs))
+                best_diff = float(diffs[best_pos])
+                used[avail[best_pos]] = True
+                if best_diff > max_eig_diff:
+                    max_eig_diff = best_diff
+
+            if max_eig_diff > eig_tol:
+                raise Fermi3DError(
+                    f"Eigenvalue mismatch at .bxsf origin k={np.round(k_origin_frac[0], 5).tolist()} "
+                    f"for {src} ({nb_bxsf} bands) vs _hr.dat ({nw} bands): "
+                    f"max|E_bxsf - E_hr| = {max_eig_diff:.3e} eV (> tol={eig_tol:.1e} eV). "
+                    "The .bxsf file and _hr.dat appear to belong to different calculations."
+                )
+            if logger is not None:
+                logger.warning(
+                    "Band count discrepancy for %s: .bxsf contains %d of %d _hr.dat bands "
+                    "(origin eigenvalues agree within max|dE|=%.3e eV; non-crossing bands were "
+                    "likely omitted). Exporting the .bxsf with --all-bands suppresses this "
+                    "warning, though it is more expensive in file size and I/O.",
+                    src,
+                    nb_bxsf,
+                    nw,
+                    max_eig_diff,
+                )
+
+
+# ---------------------------------------------------------------------------
+# Sparse Active-Voxel Refinement (Fermi3DShell) and .npz Save/Load
+# ---------------------------------------------------------------------------
+
+
+def refine_fermi3d_shell(
+    coarse: Fermi3DResult,
+    *,
+    refine: int | Sequence[int],
+    hr: HRData | None = None,
+    wout: WoutData | None = None,
+    spin_metadata: SpinMetadata | None = None,
+    fermi_energy: float | None = None,
+    shell_window: float = DEFAULT_SHELL_WINDOW,
+    wf_indices_0based: Sequence[int] | None = None,
+    compute_velocity: bool = False,
+    tr_symm: bool | None = None,
+    use_sym: bool = True,
+    verbosity: int = 0,
+    logger: logging.Logger | None = None,
+) -> Fermi3DShell:
+    """Build a sparse fine-voxel :class:`Fermi3DShell` guided by a coarse :class:`Fermi3DResult`.
+
+    Marks coarse voxels whose 8 corners straddle ``fermi_energy`` or lie within
+    ``max(shell_window, 0.5 * local_voxel_span)`` of ``fermi_energy``, subdivides
+    only those active coarse voxels by ``refine = (sx, sy, sz)``, applies
+    :class:`~qm_wannier.symmetry.Symmetry` to the unique active fine corners,
+    diagonalizes only the irreducible fine points (skipping diagonalization
+    entirely when ``refine == (1, 1, 1)``), and stores only active bands.
+    """
+    log = configure_logging(verbosity, logger=logger)
+    sx, sy, sz = _normalize_refine_spec(refine)
+    if sx < 1 or sy < 1 or sz < 1:
+        raise Fermi3DError(f"refine_fermi3d_shell requires refine >= 1, got {(sx, sy, sz)}.")
+    if shell_window < 0.0:
+        raise Fermi3DError(f"shell_window must be >= 0.0 eV, got {shell_window}.")
+
+    t0 = time.perf_counter()
+    nx, ny, nz = coarse.grid
+    nbands = int(coarse.energies.shape[3])
+    ef = coarse.fermi_energy if fermi_energy is None else float(fermi_energy)
+
+    # Gather all 8 corners per coarse voxel to find active coarse voxels & active bands.
+    e_pad = _pad_periodic_3d(coarse.energies)  # (nx+1, ny+1, nz+1, nbands)
+    c_min = np.full((nx, ny, nz, nbands), np.inf, dtype=np.float64)
+    c_max = np.full((nx, ny, nz, nbands), -np.inf, dtype=np.float64)
+    for dx, dy, dz in _CUBE_CORNER_OFFSETS:
+        sl = e_pad[dx : dx + nx, dy : dy + ny, dz : dz + nz, :]
+        np.minimum(c_min, sl, out=c_min)
+        np.maximum(c_max, sl, out=c_max)
+
+    span = c_max - c_min
+    pad = np.maximum(float(shell_window), 0.5 * span)
+    active_vb = (c_min <= ef + pad) & (c_max >= ef - pad)  # (nx, ny, nz, nbands)
+
+    active_coarse_mask = np.any(active_vb, axis=3)  # (nx, ny, nz)
+    active_band_mask = np.any(active_vb, axis=(0, 1, 2))  # (nbands,)
+
+    active_coarse_vox = np.argwhere(active_coarse_mask).astype(np.int64)  # (N_cv, 3)
+    band_indices = np.flatnonzero(active_band_mask).astype(np.int64)
+
+    fine_grid = (nx * sx, ny * sy, nz * sz)
+    fnx, fny, fnz = fine_grid
+
+    # Extract system fingerprint metadata for .npz consistency checks.
+    lattice_vectors: np.ndarray | None = None
+    recip_vectors: np.ndarray | None = None
+    atom_symbols: tuple[str, ...] = ()
+    atom_frac_coords: np.ndarray | None = None
+    if wout is not None and wout.lattice_vectors is not None:
+        lattice_vectors = np.asarray(wout.lattice_vectors, dtype=np.float64)
+        recip_vectors = 2.0 * np.pi * np.linalg.inv(lattice_vectors).T
+    elif coarse.recip_vectors is not None:
+        recip_vectors = np.asarray(coarse.recip_vectors, dtype=np.float64)
+        lattice_vectors = 2.0 * np.pi * np.linalg.inv(recip_vectors).T
+    if wout is not None and wout.atoms:
+        atom_symbols = tuple(a.symbol for a in wout.atoms)
+        atom_frac_coords = np.asarray([a.frac_coords for a in wout.atoms], dtype=np.float64)
+
+    spinors_flag: bool | None = None
+    if spin_metadata is not None:
+        spinors_flag = bool(spin_metadata.spinors)
+    elif hr is not None:
+        spinors_flag = bool(hr.spinors)
+    elif wout is not None:
+        spinors_flag = wout.spinors
+
+    num_wann = hr.num_wann if hr is not None else (
+        wout.num_wann if (wout is not None and wout.num_wann is not None) else nbands
+    )
+    wf_0b_tuple = tuple(int(i) for i in wf_indices_0based) if wf_indices_0based is not None else None
+
+    if active_coarse_vox.shape[0] == 0 or band_indices.size == 0:
+        log.warning(
+            "No active voxels found around E_F=%.4f eV (shell_window=%.3f eV); "
+            "returning empty Fermi3DShell.",
+            ef,
+            shell_window,
+        )
+        return Fermi3DShell(
+            coarse_grid=(nx, ny, nz),
+            refine=(sx, sy, sz),
+            fine_grid=fine_grid,
+            fermi_energy=ef,
+            shell_window=float(shell_window),
+            band_indices=band_indices,
+            num_wann=num_wann,
+            active_voxels=np.empty((0, 3), dtype=np.int64),
+            active_point_indices=np.empty((0,), dtype=np.int64),
+            energies=np.empty((0, band_indices.size), dtype=np.float64),
+            weights=(
+                np.empty((0, band_indices.size), dtype=np.float64)
+                if wf_0b_tuple is not None
+                else None
+            ),
+            wf_indices_0based=wf_0b_tuple,
+            fermi_velocity=(
+                np.empty((0, band_indices.size), dtype=np.float64)
+                if compute_velocity
+                else None
+            ),
+            lattice_vectors=lattice_vectors,
+            recip_vectors=recip_vectors,
+            atom_symbols=atom_symbols,
+            atom_frac_coords=atom_frac_coords,
+            spinors=spinors_flag,
+            source_hr=str(hr.source) if (hr is not None and hr.source is not None) else None,
+            source_wout=str(wout.source) if (wout is not None and wout.source is not None) else None,
+        )
+
+    # Subdivide each active coarse voxel into sx * sy * sz fine voxels.
+    sub_x, sub_y, sub_z = np.meshgrid(
+        np.arange(sx, dtype=np.int64),
+        np.arange(sy, dtype=np.int64),
+        np.arange(sz, dtype=np.int64),
+        indexing="ij",
+    )
+    sub_offsets = np.column_stack([sub_x.ravel(), sub_y.ravel(), sub_z.ravel()])  # (S, 3)
+    fine_vox = (
+        active_coarse_vox[:, np.newaxis, :] * np.array([sx, sy, sz], dtype=np.int64)
+        + sub_offsets[np.newaxis, :, :]
+    ).reshape(-1, 3)
+
+    # Unique periodic fine-grid corner points needed for all active fine voxels.
+    cx = fine_vox[:, 0 : 1] + _CUBE_CORNER_OFFSETS[np.newaxis, :, 0]
+    cy = fine_vox[:, 1 : 2] + _CUBE_CORNER_OFFSETS[np.newaxis, :, 1]
+    cz = fine_vox[:, 2 : 3] + _CUBE_CORNER_OFFSETS[np.newaxis, :, 2]
+    corner_flat = ((cx % fnx) * fny + (cy % fny)) * fnz + (cz % fnz)
+    active_point_indices = np.unique(corner_flat.ravel()).astype(np.int64)
+    n_pts = int(active_point_indices.size)
+
+    weights_shell: np.ndarray | None = None
+    vel_shell: np.ndarray | None = None
+
+    if (sx, sy, sz) == (1, 1, 1):
+        # Reuse already-computed coarse energies directly (zero extra diagonalizations!).
+        e_flat = coarse.energies.reshape(-1, nbands)
+        energies_shell = np.ascontiguousarray(
+            e_flat[active_point_indices][:, band_indices], dtype=np.float64
+        )
+        if wf_0b_tuple is not None and coarse.weights is not None:
+            w_flat = coarse.weights.reshape(-1, nbands)
+            weights_shell = np.ascontiguousarray(
+                w_flat[active_point_indices][:, band_indices], dtype=np.float64
+            )
+        if compute_velocity and coarse.fermi_velocity is not None:
+            v_flat = coarse.fermi_velocity.reshape(-1, nbands)
+            vel_shell = np.ascontiguousarray(
+                v_flat[active_point_indices][:, band_indices], dtype=np.float64
+            )
+        n_ibz_eval = 0
+    else:
+        if hr is None:
+            raise Fermi3DError(
+                f"Refining with factor {(sx, sy, sz)} requires a tight-binding Hamiltonian (--hr)."
+            )
+
+        # Convert flat fine indices -> fractional coordinates in [0, 1)^3.
+        f_iz = active_point_indices % fnz
+        rem = active_point_indices // fnz
+        f_iy = rem % fny
+        f_ix = rem // fny
+        k_active_frac = np.column_stack(
+            [f_ix / float(fnx), f_iy / float(fny), f_iz / float(fnz)]
+        )
+
+        # Reduce active fine points with Symmetry (obeying SOC --wf safety rules!).
+        sym = Symmetry(
+            hr,
+            wout=wout,
+            tr_symm=tr_symm,
+            use_sym=use_sym,
+            verbosity=verbosity,
+            logger=log,
+        )
+        eff_tr: bool | None = None
+        eff_sym: bool | None = None
+        if wf_0b_tuple is not None:
+            # Crystal ops mix Wannier orbitals; skip crystal ops when computing --wf.
+            eff_sym = False
+            if sym.use_tr and sym.tr_info is not None and not sym.tr_info.has_tr_basis:
+                log.warning(
+                    "Skipping TRS on refined shell for --wf because the Wannier basis is not T-covariant."
+                )
+                eff_tr = False
+
+        k_ibz_frac = sym.reduce_points(
+            k_active_frac,
+            apply_tr=eff_tr,
+            apply_sym=eff_sym,
+        )
+        n_ibz_eval = int(k_ibz_frac.shape[0])
+
+        if compute_velocity:
+            if lattice_vectors is None:
+                raise Fermi3DError(
+                    "Lattice vectors (.wout) are required for --velocity on refined shells."
+                )
+            e_ibz, v_ibz, _ = solve_hr_bands_and_velocity(
+                hr, k_ibz_frac, lattice_vectors, keep_eigenvectors=False
+            )
+            energies_shell = np.ascontiguousarray(
+                sym.unpack_points(e_ibz[:, band_indices]), dtype=np.float64
+            )
+            vel_shell = np.ascontiguousarray(
+                sym.unpack_points(v_ibz[:, band_indices]), dtype=np.float64
+            )
+        else:
+            e_ibz, w_ibz, _ = solve_hr_kpoints(
+                hr,
+                k_ibz_frac,
+                wf_indices_0based=wf_0b_tuple,
+                keep_eigenvectors=False,
+            )
+            energies_shell = np.ascontiguousarray(
+                sym.unpack_points(e_ibz[:, band_indices]), dtype=np.float64
+            )
+            if w_ibz is not None:
+                weights_shell = np.ascontiguousarray(
+                    sym.unpack_points(w_ibz[:, band_indices]), dtype=np.float64
+                )
+
+    shell = Fermi3DShell(
+        coarse_grid=(nx, ny, nz),
+        refine=(sx, sy, sz),
+        fine_grid=fine_grid,
+        fermi_energy=ef,
+        shell_window=float(shell_window),
+        band_indices=band_indices,
+        num_wann=num_wann,
+        active_voxels=fine_vox,
+        active_point_indices=active_point_indices,
+        energies=energies_shell,
+        weights=weights_shell,
+        wf_indices_0based=wf_0b_tuple if weights_shell is not None else None,
+        fermi_velocity=vel_shell,
+        lattice_vectors=lattice_vectors,
+        recip_vectors=recip_vectors,
+        atom_symbols=atom_symbols,
+        atom_frac_coords=atom_frac_coords,
+        spinors=spinors_flag,
+        source_hr=str(hr.source) if (hr is not None and hr.source is not None) else None,
+        source_wout=str(wout.source) if (wout is not None and wout.source is not None) else None,
+    )
+
+    elapsed = time.perf_counter() - t0
+    log.info(
+        "Built sparse Fermi3DShell: coarse %dx%dx%d x refine %dx%dx%d -> effective %dx%dx%d "
+        "(%d/%d active voxels = %.1f%%, %d unique fine pts, %d IBZ evals, %d/%d active bands, "
+        "E_F=%.4f eV, shell_window=%.3f eV) in %.3f s.",
+        nx,
+        ny,
+        nz,
+        sx,
+        sy,
+        sz,
+        fnx,
+        fny,
+        fnz,
+        shell.n_voxels_active,
+        shell.n_voxels_total,
+        100.0 * shell.active_fraction,
+        n_pts,
+        n_ibz_eval,
+        band_indices.size,
+        nbands,
+        ef,
+        shell_window,
+        elapsed,
+    )
+    return shell
+
+
+def save_fermi3d_shell(
+    path: str | Path,
+    shell: Fermi3DShell,
+    *,
+    logger: logging.Logger | None = None,
+) -> Path:
+    """Save a sparse :class:`Fermi3DShell` (including system consistency metadata) to ``.npz``."""
+    out_path = Path(path)
+    if out_path.suffix.lower() != ".npz":
+        out_path = out_path.with_suffix(out_path.suffix + ".npz")
+    if out_path.parent and not out_path.parent.exists():
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    payload: dict[str, Any] = {
+        "format_version": np.array(SHELL_FORMAT_VERSION, dtype=np.int64),
+        "coarse_grid": np.asarray(shell.coarse_grid, dtype=np.int64),
+        "refine": np.asarray(shell.refine, dtype=np.int64),
+        "fine_grid": np.asarray(shell.fine_grid, dtype=np.int64),
+        "fermi_energy": np.array(float(shell.fermi_energy), dtype=np.float64),
+        "shell_window": np.array(float(shell.shell_window), dtype=np.float64),
+        "band_indices": np.asarray(shell.band_indices, dtype=np.int64),
+        "num_wann": np.array(int(shell.num_wann), dtype=np.int64),
+        "active_voxels": np.asarray(shell.active_voxels, dtype=np.int64),
+        "active_point_indices": np.asarray(shell.active_point_indices, dtype=np.int64),
+        "energies": np.asarray(shell.energies, dtype=np.float64),
+        "has_weights": np.array(shell.weights is not None, dtype=bool),
+        "has_fermi_velocity": np.array(shell.fermi_velocity is not None, dtype=bool),
+        "has_lattice_vectors": np.array(shell.lattice_vectors is not None, dtype=bool),
+        "has_recip_vectors": np.array(shell.recip_vectors is not None, dtype=bool),
+        "has_atoms": np.array(
+            bool(shell.atom_symbols) and shell.atom_frac_coords is not None, dtype=bool
+        ),
+        "spinors_state": np.array(
+            -1 if shell.spinors is None else (1 if shell.spinors else 0), dtype=np.int8
+        ),
+        "source_hr": np.array(shell.source_hr or "", dtype=str),
+        "source_wout": np.array(shell.source_wout or "", dtype=str),
+    }
+    if shell.weights is not None:
+        payload["weights"] = np.asarray(shell.weights, dtype=np.float64)
+        payload["wf_indices_0based"] = np.asarray(
+            shell.wf_indices_0based if shell.wf_indices_0based is not None else (),
+            dtype=np.int64,
+        )
+    if shell.fermi_velocity is not None:
+        payload["fermi_velocity"] = np.asarray(shell.fermi_velocity, dtype=np.float64)
+    if shell.lattice_vectors is not None:
+        payload["lattice_vectors"] = np.asarray(shell.lattice_vectors, dtype=np.float64)
+    if shell.recip_vectors is not None:
+        payload["recip_vectors"] = np.asarray(shell.recip_vectors, dtype=np.float64)
+    if shell.atom_symbols and shell.atom_frac_coords is not None:
+        payload["atom_symbols"] = np.asarray(shell.atom_symbols, dtype=str)
+        payload["atom_frac_coords"] = np.asarray(shell.atom_frac_coords, dtype=np.float64)
+
+    np.savez_compressed(out_path, **payload)
+    if logger is not None:
+        size_kb = out_path.stat().st_size / 1024.0
+        logger.info(
+            "Saved sparse Fermi3DShell to %s (%.1f KB; effective %dx%dx%d, %d active voxels, E_F=%.6f eV).",
+            out_path,
+            size_kb,
+            *shell.fine_grid,
+            shell.n_voxels_active,
+            shell.fermi_energy,
+        )
+    return out_path
+
+
+def load_fermi3d_shell(
+    path: str | Path,
+    *,
+    fermi_energy: float | None,
+    fermi_tol: float = DEFAULT_SHELL_FERMI_TOL,
+    wout: WoutData | None = None,
+    hr: HRData | None = None,
+    spin_metadata: SpinMetadata | None = None,
+    lattice_tol: float = 1e-4,
+    atom_tol: float = 1e-3,
+    verbosity: int = 0,
+    logger: logging.Logger | None = None,
+) -> Fermi3DShell:
+    """Load a sparse :class:`Fermi3DShell` from ``.npz`` with strict Fermi-energy and system checks.
+
+    Args:
+        path: Input ``.npz`` file path created by :func:`save_fermi3d_shell`.
+        fermi_energy: **Required** Fermi energy in **eV**; raises :class:`Fermi3DError`
+            if omitted (``None``) or if it differs from the stored Fermi energy by more
+            than ``fermi_tol``.
+        fermi_tol: Allowed absolute difference in **eV** between requested and stored ``fermi_energy``.
+        wout: Optional :class:`WoutData` for verifying lattice vectors, atomic structure,
+            and ``num_wann`` against the stored system fingerprint.
+        hr: Optional :class:`HRData` for verifying ``num_wann`` and ``spinors``.
+        spin_metadata: Optional :class:`SpinMetadata` for verifying ``spinors``.
+
+    Raises:
+        Fermi3DError: If ``fermi_energy`` is missing/mismatched, the file is invalid,
+            or any physical system fingerprint differs.
+    """
+    log = configure_logging(verbosity, logger=logger)
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise Fermi3DError(f"Refined Fermi-surface .npz file not found: {file_path}")
+
+    if fermi_energy is None or not np.isfinite(float(fermi_energy)):
+        raise Fermi3DError(
+            f"Loading {file_path} requires an explicit Fermi energy (-f / fermi_energy) "
+            "to verify consistency with the stored Fermi3DShell."
+        )
+    req_ef = float(fermi_energy)
+
+    try:
+        data = np.load(file_path, allow_pickle=False)
+    except Exception as exc:
+        raise Fermi3DError(f"Failed to load .npz shell {file_path}: {exc}") from exc
+
+    with data:
+        required_keys = (
+            "format_version",
+            "coarse_grid",
+            "refine",
+            "fine_grid",
+            "fermi_energy",
+            "shell_window",
+            "band_indices",
+            "num_wann",
+            "active_voxels",
+            "active_point_indices",
+            "energies",
+        )
+        missing = [k for k in required_keys if k not in data]
+        if missing:
+            raise Fermi3DError(
+                f"{file_path}: not a valid qm-wannier Fermi3DShell .npz (missing keys: {missing})."
+            )
+
+        version = int(data["format_version"])
+        if version != SHELL_FORMAT_VERSION:
+            raise Fermi3DError(
+                f"{file_path}: unsupported Fermi3DShell format_version={version} "
+                f"(expected {SHELL_FORMAT_VERSION})."
+            )
+
+        stored_ef = float(data["fermi_energy"])
+        ef_diff = abs(req_ef - stored_ef)
+        if ef_diff > fermi_tol:
+            raise Fermi3DError(
+                f"Fermi energy mismatch when loading {file_path}: requested E_F={req_ef:.6f} eV, "
+                f"but stored .npz shell was computed at E_F={stored_ef:.6f} eV "
+                f"(|diff|={ef_diff:.3e} eV > tol={fermi_tol:.1e} eV)."
+            )
+
+        coarse_grid = tuple(int(v) for v in data["coarse_grid"].tolist())
+        refine_tuple = tuple(int(v) for v in data["refine"].tolist())
+        fine_grid = tuple(int(v) for v in data["fine_grid"].tolist())
+        if len(coarse_grid) != 3 or len(refine_tuple) != 3 or len(fine_grid) != 3:
+            raise Fermi3DError(f"{file_path}: malformed grid metadata in .npz shell.")
+        expected_fine = (
+            coarse_grid[0] * refine_tuple[0],
+            coarse_grid[1] * refine_tuple[1],
+            coarse_grid[2] * refine_tuple[2],
+        )
+        if fine_grid != expected_fine:
+            raise Fermi3DError(
+                f"{file_path}: inconsistent fine_grid={fine_grid} vs coarse_grid*refine={expected_fine}."
+            )
+
+        shell_window = float(data["shell_window"])
+        band_indices = np.asarray(data["band_indices"], dtype=np.int64)
+        num_wann = int(data["num_wann"])
+        active_voxels = np.asarray(data["active_voxels"], dtype=np.int64)
+        active_point_indices = np.asarray(data["active_point_indices"], dtype=np.int64)
+        energies = np.asarray(data["energies"], dtype=np.float64)
+
+        if energies.shape != (active_point_indices.size, band_indices.size):
+            raise Fermi3DError(
+                f"{file_path}: energies shape {energies.shape} does not match "
+                f"({active_point_indices.size}, {band_indices.size})."
+            )
+        if not np.all(np.isfinite(energies)):
+            raise Fermi3DError(f"{file_path}: non-finite values detected in stored energies.")
+        n_fine_total = fine_grid[0] * fine_grid[1] * fine_grid[2]
+        if active_point_indices.size > 0 and (
+            int(active_point_indices[0]) < 0 or int(active_point_indices[-1]) >= n_fine_total
+        ):
+            raise Fermi3DError(f"{file_path}: active_point_indices out of bounds for {fine_grid}.")
+
+        weights = (
+            np.asarray(data["weights"], dtype=np.float64)
+            if bool(data.get("has_weights", False)) and "weights" in data
+            else None
+        )
+        wf_0b = (
+            tuple(int(i) for i in data["wf_indices_0based"].tolist())
+            if weights is not None and "wf_indices_0based" in data
+            else None
+        )
+        fermi_velocity = (
+            np.asarray(data["fermi_velocity"], dtype=np.float64)
+            if bool(data.get("has_fermi_velocity", False)) and "fermi_velocity" in data
+            else None
+        )
+        lattice_vectors = (
+            np.asarray(data["lattice_vectors"], dtype=np.float64)
+            if bool(data.get("has_lattice_vectors", False)) and "lattice_vectors" in data
+            else None
+        )
+        recip_vectors = (
+            np.asarray(data["recip_vectors"], dtype=np.float64)
+            if bool(data.get("has_recip_vectors", False)) and "recip_vectors" in data
+            else None
+        )
+        atom_symbols: tuple[str, ...] = ()
+        atom_frac_coords: np.ndarray | None = None
+        if bool(data.get("has_atoms", False)) and "atom_symbols" in data and "atom_frac_coords" in data:
+            atom_symbols = tuple(str(s) for s in data["atom_symbols"].tolist())
+            atom_frac_coords = np.asarray(data["atom_frac_coords"], dtype=np.float64)
+
+        spin_state = int(data["spinors_state"]) if "spinors_state" in data else -1
+        stored_spinors: bool | None = None if spin_state < 0 else bool(spin_state)
+        source_hr = str(data["source_hr"]) if "source_hr" in data else ""
+        source_wout = str(data["source_wout"]) if "source_wout" in data else ""
+
+    # System consistency checks against current wout / hr / spin_metadata!
+    if wout is not None:
+        if wout.num_wann is not None and wout.num_wann != num_wann:
+            raise Fermi3DError(
+                f"System mismatch loading {file_path}: .wout has num_wann={wout.num_wann}, "
+                f"but .npz shell was computed for num_wann={num_wann}."
+            )
+        if wout.lattice_vectors is not None and lattice_vectors is not None:
+            lat_diff = float(np.max(np.abs(np.asarray(wout.lattice_vectors) - lattice_vectors)))
+            if lat_diff > lattice_tol:
+                raise Fermi3DError(
+                    f"Crystal lattice mismatch loading {file_path}: max|A_wout - A_npz|="
+                    f"{lat_diff:.3e} Ang (> tol={lattice_tol:.1e} Ang). Are these the same system?"
+                )
+        if wout.atoms and atom_symbols and atom_frac_coords is not None:
+            wout_syms = tuple(a.symbol for a in wout.atoms)
+            if wout_syms != atom_symbols:
+                raise Fermi3DError(
+                    f"Atomic species mismatch loading {file_path}: .wout has {wout_syms}, "
+                    f"but .npz shell has {atom_symbols}."
+                )
+            wout_frac = np.asarray([a.frac_coords for a in wout.atoms], dtype=np.float64)
+            delta = wout_frac - atom_frac_coords
+            delta -= np.rint(delta)
+            atom_diff = float(np.max(np.abs(delta)))
+            if atom_diff > atom_tol:
+                raise Fermi3DError(
+                    f"Atomic positions mismatch loading {file_path}: max fractional shift "
+                    f"{atom_diff:.3e} (> tol={atom_tol:.1e}). Are these the same system?"
+                )
+
+    if hr is not None:
+        if hr.num_wann != num_wann:
+            raise Fermi3DError(
+                f"System mismatch loading {file_path}: _hr.dat has num_wann={hr.num_wann}, "
+                f"but .npz shell was computed for num_wann={num_wann}."
+            )
+        if stored_spinors is not None and bool(hr.spinors) != stored_spinors:
+            raise Fermi3DError(
+                f"Spinor mismatch loading {file_path}: _hr.dat has spinors={hr.spinors}, "
+                f"but .npz shell has spinors={stored_spinors}."
+            )
+
+    if spin_metadata is not None and stored_spinors is not None:
+        if bool(spin_metadata.spinors) != stored_spinors:
+            raise Fermi3DError(
+                f"Spinor/SOC mismatch loading {file_path}: current inputs resolved "
+                f"spinors={spin_metadata.spinors}, but .npz shell has spinors={stored_spinors}."
+            )
+
+    shell = Fermi3DShell(
+        coarse_grid=coarse_grid,  # type: ignore[arg-type]
+        refine=refine_tuple,  # type: ignore[arg-type]
+        fine_grid=fine_grid,  # type: ignore[arg-type]
+        fermi_energy=stored_ef,
+        shell_window=shell_window,
+        band_indices=band_indices,
+        num_wann=num_wann,
+        active_voxels=active_voxels,
+        active_point_indices=active_point_indices,
+        energies=energies,
+        weights=weights,
+        wf_indices_0based=wf_0b,
+        fermi_velocity=fermi_velocity,
+        lattice_vectors=lattice_vectors,
+        recip_vectors=recip_vectors,
+        atom_symbols=atom_symbols,
+        atom_frac_coords=atom_frac_coords,
+        spinors=stored_spinors,
+        source_hr=source_hr or None,
+        source_wout=source_wout or None,
+    )
+    log.info(
+        "Loaded sparse Fermi3DShell from %s: effective %dx%dx%d (coarse %dx%dx%d x %dx%dx%d), "
+        "%d active voxels (%.1f%%), %d active bands, E_F=%.6f eV (verified).",
+        file_path,
+        *shell.fine_grid,
+        *shell.coarse_grid,
+        *shell.refine,
+        shell.n_voxels_active,
+        100.0 * shell.active_fraction,
+        shell.band_indices.size,
+        shell.fermi_energy,
+    )
+    return shell
 
 
 # ---------------------------------------------------------------------------
@@ -1379,7 +2434,7 @@ class Fermi3DPlotter:
 
     def __init__(
         self,
-        result: Fermi3DResult,
+        result: Fermi3DResult | Fermi3DShell,
         config: Fermi3DConfig,
         *,
         wout: WoutData | None = None,
@@ -1778,9 +2833,13 @@ class Fermi3DWorkflow:
         self.logger = configure_logging(config.verbosity, logger=logger)
         self.hr: HRData | None = hr
         self.result: Fermi3DResult | None = None
+        self.shell: Fermi3DShell | None = None
 
-        if self.hr is None and self.config.input_bxsf_path is None:
-            assert self.config.hr_path is not None
+        if (
+            self.hr is None
+            and self.config.hr_path is not None
+            and self.config.input_fs_path is None
+        ):
             spinors = (
                 self.config.spin_metadata.spinors
                 if self.config.spin_metadata is not None
@@ -1815,34 +2874,32 @@ class Fermi3DWorkflow:
         self,
         *,
         grid: tuple[int, int, int] | None = None,
+        refine: int | Sequence[int] | None = _UNSET,
+        shell_window: float | None = None,
         keep_eigenvectors: bool = False,
         tr_symm: bool | None = _UNSET,
         use_sym: bool = _UNSET,
-    ) -> Fermi3DResult:
-        """Diagonalize :math:`H(\\mathbf{k})` across the 3D periodic mesh, or load ``input_bxsf_path``.
+    ) -> Fermi3DResult | Fermi3DShell:
+        """Compute coarse 3D bands (and optional refined :class:`Fermi3DShell`), or load ``.bxsf``/``.npz``.
 
-        Eigenvectors are not stored by default (``keep_eigenvectors=False``) to
-        avoid excessive memory consumption on 3D grids. When ``config.input_bxsf_path``
-        is set, populates ``self.result`` directly from the ``.bxsf`` file instead
-        of diagonalizing.
+        - Default ``refine=0``: computes standard coarse :class:`Fermi3DResult` only.
+        - ``refine=N`` (``N >= 1``, including ``N=1``): builds a sparse active-voxel
+          :class:`Fermi3DShell` guided by the coarse grid (stored on both ``self.shell``
+          and ``self.result.shell``).
+        - ``config.input_fs_path`` (``--in-fs``): loads a saved ``.npz`` shell after
+          verifying the required ``fermi_energy`` and physical system consistency.
         """
-        if self.config.input_bxsf_path is not None:
-            self.result = read_bxsf(
-                self.config.input_bxsf_path,
-                verbosity=self.config.verbosity,
-                logger=self.logger,
-            )
-            if self.config.fermi_energy is not None:
-                self.result.fermi_energy = float(self.config.fermi_energy)
-                self.result.fermi_energy_known = True
-            return self.result
-
+        if refine is not _UNSET:
+            self.config.refine = _normalize_refine_spec(refine)
+        if shell_window is not None:
+            self.config.shell_window = float(shell_window)
         if grid is not None:
             if len(grid) != 3:
                 raise Fermi3DError(
                     f"Invalid 3D grid {grid!r}: expected a 3-tuple (nx, ny, nz)."
                 )
             self.config.grid = (int(grid[0]), int(grid[1]), int(grid[2]))
+            self.config.grid_explicit = True
         if tr_symm is not _UNSET:
             self.config.tr_symm = tr_symm
         if use_sym is not _UNSET:
@@ -1850,18 +2907,85 @@ class Fermi3DWorkflow:
 
         self.config.validate()
 
-        assert self.hr is not None
-        calculator = Fermi3DCalculator(
-            self.hr,
-            self.config,
-            wout=self.config.wout,
-            logger=self.logger,
-        )
-        try:
-            self.result = calculator.run(keep_eigenvectors=keep_eigenvectors)
-        except SymmetryError as exc:
-            raise Fermi3DError(str(exc)) from exc
+        if self.config.input_fs_path is not None:
+            # Resolve required Fermi energy from explicit config or .wout (must NOT default to 0.0!).
+            req_ef: float | None = self.config.fermi_energy
+            if req_ef is None and self.config.wout is not None:
+                req_ef = self.config.wout.fermi_energy
+            self.shell = load_fermi3d_shell(
+                self.config.input_fs_path,
+                fermi_energy=req_ef,
+                wout=self.config.wout,
+                hr=self.hr,
+                spin_metadata=self.config.spin_metadata,
+                verbosity=self.config.verbosity,
+                logger=self.logger,
+            )
+            self.result = None
+            return self.shell
+
+        if self.config.input_bxsf_path is not None:
+            self.result = read_bxsf(
+                self.config.input_bxsf_path,
+                verbosity=self.config.verbosity,
+                logger=self.logger,
+            )
+            validate_bxsf_consistency(
+                self.result,
+                bxsf_path=self.config.input_bxsf_path,
+                hr=self.hr,
+                wout=self.config.wout,
+                expected_grid=self.config.grid if self.config.grid_explicit else None,
+                expected_fermi_energy=self.config.fermi_energy,
+                logger=self.logger,
+            )
+            if self.config.fermi_energy is not None:
+                self.result.fermi_energy = float(self.config.fermi_energy)
+                self.result.fermi_energy_known = True
+        else:
+            assert self.hr is not None
+            calculator = Fermi3DCalculator(
+                self.hr,
+                self.config,
+                wout=self.config.wout,
+                logger=self.logger,
+            )
+            try:
+                self.result = calculator.run(keep_eigenvectors=keep_eigenvectors)
+            except SymmetryError as exc:
+                raise Fermi3DError(str(exc)) from exc
+
+        if self.config.refine_enabled:
+            assert self.result is not None
+            self.shell = refine_fermi3d_shell(
+                self.result,
+                refine=self.config.refine_tuple,
+                hr=self.hr,
+                wout=self.config.wout,
+                spin_metadata=self.config.spin_metadata,
+                fermi_energy=self.result.fermi_energy,
+                shell_window=self.config.shell_window,
+                wf_indices_0based=self.config.wf_indices_0based,
+                compute_velocity=self.config.fermi_velocity,
+                tr_symm=self.config.tr_symm,
+                use_sym=self.config.use_sym,
+                verbosity=self.config.verbosity,
+                logger=self.logger,
+            )
+            self.result.shell = self.shell
+        else:
+            self.shell = None
+
         return self.result
+
+    def save_shell(self, path: str | Path) -> Path:
+        """Save ``self.shell`` (refined sparse voxel grid) to ``.npz``."""
+        if self.shell is None:
+            raise Fermi3DError(
+                "No refined Fermi3DShell available to save; run with refine >= 1 (e.g. --refine 2) "
+                "or load one with --in-fs first."
+            )
+        return save_fermi3d_shell(path, self.shell, logger=self.logger)
 
     def export_bxsf(
         self,
@@ -1870,9 +2994,12 @@ class Fermi3DWorkflow:
         fermi_energy: float | None = None,
         only_crossing: bool = True,
     ) -> Path:
-        """Write an XCrySDen / Wannier90 ``.bxsf`` file from ``self.result``."""
+        """Write an XCrySDen / Wannier90 ``.bxsf`` file strictly from the coarse ``self.result`` grid."""
         if self.result is None:
-            raise Fermi3DError("Fermi3DWorkflow.run() must be called before export_bxsf().")
+            raise Fermi3DError(
+                "export_bxsf() requires a coarse 3D grid (self.result); .bxsf export is "
+                "always performed on the coarse grid, not on a sparse .npz shell."
+            )
         cell = _extract_lattice_vectors(self.config.wout, purpose=".bxsf export")
         return write_bxsf(
             path,
@@ -1883,6 +3010,23 @@ class Fermi3DWorkflow:
             logger=self.logger,
         )
 
+    def _resolve_bz_polyhedron(self, target: Fermi3DResult | Fermi3DShell) -> BZPolyhedron3D:
+        if target.bz_polyhedron is None:
+            if self.config.wout is not None and self.config.wout.lattice_vectors is not None:
+                cell = _extract_lattice_vectors(
+                    self.config.wout, purpose="3D 1st Brillouin zone (--bz) extraction"
+                )
+            elif isinstance(target, Fermi3DShell) and target.lattice_vectors is not None:
+                cell = target.lattice_vectors
+            elif target.recip_vectors is not None:
+                cell = 2.0 * np.pi * np.linalg.inv(target.recip_vectors).T
+            else:
+                cell = _extract_lattice_vectors(
+                    self.config.wout, purpose="3D 1st Brillouin zone (--bz) extraction"
+                )
+            target.bz_polyhedron = compute_bz_polyhedron(cell)
+        return target.bz_polyhedron
+
     def extract_surface(
         self,
         *,
@@ -1890,34 +3034,49 @@ class Fermi3DWorkflow:
         bz: bool | None = None,
         gamma_centered: bool | None = None,
         scalar_field: np.ndarray | None = None,
+        use_shell: bool | None = None,
     ) -> dict[int, FermiSurfaceMesh]:
-        """Extract 3D Fermi-surface meshes for all crossing bands without mutating raw energies."""
+        """Extract 3D Fermi-surface meshes from ``self.shell`` (when refined/loaded) or ``self.result``."""
+        want_shell = (self.shell is not None) if use_shell is None else bool(use_shell)
+        if want_shell:
+            if self.shell is None:
+                raise Fermi3DError("No refined Fermi3DShell is available; run with refine >= 1.")
+            shell = self.shell
+            use_bz = self.config.bz if bz is None else bool(bz)
+            use_gamma = (
+                self.config.gamma_centered if gamma_centered is None else bool(gamma_centered)
+            )
+            ef = shell.fermi_energy if fermi_energy is None else float(fermi_energy)
+            poly = self._resolve_bz_polyhedron(shell) if use_bz else None
+
+            meshes: dict[int, FermiSurfaceMesh] = {}
+            for col in range(shell.band_indices.size):
+                sc_col = scalar_field[:, col] if scalar_field is not None else None
+                mesh = extract_shell_isosurface_mesh(
+                    shell,
+                    band_col=col,
+                    fermi_energy=ef,
+                    scalar_col=sc_col,
+                    bz=use_bz,
+                    gamma_centered=use_gamma,
+                    bz_polyhedron=poly,
+                )
+                if mesh.faces.shape[0] > 0:
+                    meshes[int(shell.band_indices[col])] = mesh
+            shell.meshes = meshes
+            return meshes
+
         if self.result is None:
             raise Fermi3DError("Fermi3DWorkflow.run() must be called before extract_surface().")
 
         use_bz = self.config.bz if bz is None else bool(bz)
         use_gamma = self.config.gamma_centered if gamma_centered is None else bool(gamma_centered)
         ef = self.result.fermi_energy if fermi_energy is None else float(fermi_energy)
-
-        poly: BZPolyhedron3D | None = None
-        if use_bz:
-            if self.result.bz_polyhedron is None:
-                if self.config.wout is not None and self.config.wout.lattice_vectors is not None:
-                    cell = _extract_lattice_vectors(
-                        self.config.wout, purpose="3D 1st Brillouin zone (--bz) extraction"
-                    )
-                elif self.result.recip_vectors is not None:
-                    cell = 2.0 * np.pi * np.linalg.inv(self.result.recip_vectors).T
-                else:
-                    cell = _extract_lattice_vectors(
-                        self.config.wout, purpose="3D 1st Brillouin zone (--bz) extraction"
-                    )
-                self.result.bz_polyhedron = compute_bz_polyhedron(cell)
-            poly = self.result.bz_polyhedron
+        poly = self._resolve_bz_polyhedron(self.result) if use_bz else None
 
         e_rel = self.result.shifted_energies(ef)
         crossing = self.result.crossing_bands(ef)
-        meshes: dict[int, FermiSurfaceMesh] = {}
+        meshes = {}
         for b in crossing:
             sc_b = scalar_field[:, :, :, b] if scalar_field is not None else None
             mesh = extract_isosurface_mesh(
@@ -1951,12 +3110,8 @@ class Fermi3DWorkflow:
         show: bool = True,
         block: bool = False,
     ) -> tuple[Figure, Axes3D]:
-        """Plot 3D Fermi surface from ``self.result`` without re-diagonalizing or mutating raw data.
-
-        Pass ``show=False`` in library mode to retrieve ``(fig, ax)`` for further
-        Matplotlib customization before calling ``plt.show()`` or ``fig.savefig(...)``.
-        """
-        if self.result is None:
+        """Plot 3D Fermi surface from ``self.shell`` (when refined/loaded) or ``self.result``."""
+        if self.result is None and self.shell is None:
             raise Fermi3DError("Fermi3DWorkflow.run() must be called before plot().")
 
         if color_limits is not None and color_limits[0] >= color_limits[1]:
@@ -1998,73 +3153,102 @@ class Fermi3DWorkflow:
         out_path = Path(savefig) if savefig is not None else None
 
         scalar_field: np.ndarray | None = None
+        active_target: Fermi3DResult | Fermi3DShell
 
-        if use_velocity:
-            if self.result.fermi_velocity is None:
+        if self.shell is not None:
+            active_target = self.shell
+            if use_velocity:
+                if self.shell.fermi_velocity is None:
+                    raise Fermi3DError(
+                        "Fermi velocity was not computed for this Fermi3DShell; "
+                        "run with --velocity / fermi_velocity=True."
+                    )
+                scalar_field = self.shell.fermi_velocity
+            elif wf_1based is not None:
+                wf_0based = tuple(i - 1 for i in wf_1based)
+                if self.shell.weights is None or self.shell.wf_indices_0based != wf_0based:
+                    raise Fermi3DError(
+                        "Requested Wannier weights were not computed for this Fermi3DShell; "
+                        "set wf_raw on Fermi3DConfig before run()."
+                    )
+                scalar_field = self.shell.weights
+            meshes = self.extract_surface(
+                fermi_energy=fermi_energy,
+                bz=use_bz,
+                gamma_centered=use_gamma,
+                scalar_field=scalar_field,
+                use_shell=True,
+            )
+        else:
+            assert self.result is not None
+            active_target = self.result
+            if use_velocity:
+                if self.result.fermi_velocity is None:
+                    if self.hr is None:
+                        raise Fermi3DError(
+                            "Cannot compute Fermi velocity without a tight-binding Hamiltonian (--hr)."
+                        )
+                    if self.result.eigenvectors is None:
+                        raise Fermi3DError(
+                            "Eigenvectors were not kept during Fermi3DWorkflow.run(); "
+                            "re-run with keep_eigenvectors=True (or set fermi_velocity=True "
+                            "on Fermi3DConfig before run()) to compute |grad_k E| without re-diagonalizing."
+                        )
+                    vel_cell = _extract_lattice_vectors(
+                        self.config.wout, purpose="Fermi-velocity (--velocity) calculation"
+                    )
+                    nx, ny, nz = self.result.grid
+                    g1, g2, g3 = np.meshgrid(
+                        self.result.k1_1d, self.result.k2_1d, self.result.k3_1d, indexing="ij"
+                    )
+                    k_flat = np.column_stack([g1.ravel(), g2.ravel(), g3.ravel()])
+                    evec_flat = self.result.eigenvectors.reshape(
+                        nx * ny * nz, self.hr.num_wann, self.hr.num_wann
+                    )
+                    vel_flat = compute_velocity_from_eigenvectors(
+                        self.hr, k_flat, evec_flat, vel_cell
+                    )
+                    self.result.fermi_velocity = vel_flat.reshape(nx, ny, nz, self.hr.num_wann)
+                scalar_field = self.result.fermi_velocity
+            elif wf_1based is not None:
                 if self.hr is None:
                     raise Fermi3DError(
-                        "Cannot compute Fermi velocity without a tight-binding Hamiltonian (--hr)."
+                        "Cannot compute Wannier orbital weights without a tight-binding Hamiltonian (--hr)."
                     )
-                if self.result.eigenvectors is None:
+                if wf_1based[-1] > self.hr.num_wann:
                     raise Fermi3DError(
-                        "Eigenvectors were not kept during Fermi3DWorkflow.run(); "
-                        "re-run with keep_eigenvectors=True (or set fermi_velocity=True "
-                        "on Fermi3DConfig before run()) to compute |grad_k E| without re-diagonalizing."
+                        f"Wannier function index {wf_1based[-1]} exceeds num_wann={self.hr.num_wann} "
+                        f"(valid 1-based range: 1..{self.hr.num_wann})."
                     )
-                vel_cell = _extract_lattice_vectors(
-                    self.config.wout, purpose="Fermi-velocity (--velocity) calculation"
-                )
-                nx, ny, nz = self.result.grid
-                g1, g2, g3 = np.meshgrid(
-                    self.result.k1_1d, self.result.k2_1d, self.result.k3_1d, indexing="ij"
-                )
-                k_flat = np.column_stack([g1.ravel(), g2.ravel(), g3.ravel()])
-                evec_flat = self.result.eigenvectors.reshape(
-                    nx * ny * nz, self.hr.num_wann, self.hr.num_wann
-                )
-                vel_flat = compute_velocity_from_eigenvectors(
-                    self.hr, k_flat, evec_flat, vel_cell
-                )
-                self.result.fermi_velocity = vel_flat.reshape(nx, ny, nz, self.hr.num_wann)
-            scalar_field = self.result.fermi_velocity
-        elif wf_1based is not None:
-            if self.hr is None:
-                raise Fermi3DError(
-                    "Cannot compute Wannier orbital weights without a tight-binding Hamiltonian (--hr)."
-                )
-            if wf_1based[-1] > self.hr.num_wann:
-                raise Fermi3DError(
-                    f"Wannier function index {wf_1based[-1]} exceeds num_wann={self.hr.num_wann} "
-                    f"(valid 1-based range: 1..{self.hr.num_wann})."
-                )
-            wf_0based = tuple(i - 1 for i in wf_1based)
-            if self.result.weights is None or self.result.wf_indices_0based != wf_0based:
-                if self.result.eigenvectors is None:
-                    raise Fermi3DError(
-                        "Eigenvectors were not kept during Fermi3DWorkflow.run(); "
-                        "re-run with keep_eigenvectors=True (or set wf_raw on Fermi3DConfig "
-                        "before run()) to compute Wannier projections without re-diagonalizing."
+                wf_0based = tuple(i - 1 for i in wf_1based)
+                if self.result.weights is None or self.result.wf_indices_0based != wf_0based:
+                    if self.result.eigenvectors is None:
+                        raise Fermi3DError(
+                            "Eigenvectors were not kept during Fermi3DWorkflow.run(); "
+                            "re-run with keep_eigenvectors=True (or set wf_raw on Fermi3DConfig "
+                            "before run()) to compute Wannier projections without re-diagonalizing."
+                        )
+                    if self.config.verbosity >= 0:
+                        print(
+                            f"Wannier functions (1-based -> 0-based Python): "
+                            f"{list(wf_1based)} -> {list(wf_0based)}"
+                        )
+                    self.result.weights = compute_weights_from_eigenvectors(
+                        self.result.eigenvectors, wf_0based
                     )
-                if self.config.verbosity >= 0:
-                    print(
-                        f"Wannier functions (1-based -> 0-based Python): "
-                        f"{list(wf_1based)} -> {list(wf_0based)}"
-                    )
-                self.result.weights = compute_weights_from_eigenvectors(
-                    self.result.eigenvectors, wf_0based
-                )
-                self.result.wf_indices_0based = wf_0based
-            scalar_field = self.result.weights
+                    self.result.wf_indices_0based = wf_0based
+                scalar_field = self.result.weights
 
-        meshes = self.extract_surface(
-            fermi_energy=fermi_energy,
-            bz=use_bz,
-            gamma_centered=use_gamma,
-            scalar_field=scalar_field,
-        )
+            meshes = self.extract_surface(
+                fermi_energy=fermi_energy,
+                bz=use_bz,
+                gamma_centered=use_gamma,
+                scalar_field=scalar_field,
+                use_shell=False,
+            )
 
         plotter = Fermi3DPlotter(
-            self.result,
+            active_target,
             self.config,
             wout=self.config.wout,
             logger=self.logger,
@@ -2124,12 +3308,14 @@ def run_fermi3d_workflow(
     show: bool = True,
     block: bool = False,
     logger: logging.Logger | None = None,
-) -> tuple[Fermi3DResult, Figure | None, Axes3D | None]:
-    """Convenience wrapper executing :class:`Fermi3DWorkflow` ``run()``, optional ``.bxsf``, and ``plot()``."""
+) -> tuple[Fermi3DResult | Fermi3DShell, Figure | None, Axes3D | None]:
+    """Convenience wrapper executing :class:`Fermi3DWorkflow` ``run()``, optional exports, and ``plot()``."""
     workflow = Fermi3DWorkflow(config, logger=logger)
     result = workflow.run(keep_eigenvectors=keep_eigenvectors)
     if config.bxsf_path is not None:
         workflow.export_bxsf(config.bxsf_path, only_crossing=not config.all_bands)
+    if config.out_fs_path is not None:
+        workflow.save_shell(config.out_fs_path)
     if config.no_plot:
         return result, None, None
     fig, ax = workflow.plot(show=show, block=block)

@@ -22,6 +22,7 @@ from qm_wannier.fermi2d import (
 )
 from qm_wannier.fermi3d import (
     DEFAULT_FERMI3D_GRID,
+    DEFAULT_SHELL_WINDOW,
     Fermi3DConfig,
     Fermi3DError,
 )
@@ -92,7 +93,12 @@ class ParsedCLIArgs:
 
     # `fermi3D`-specific options
     input_bxsf: Path | None = None
+    input_fs: Path | None = None
+    out_fs: Path | None = None
     grid3d: tuple[int, int, int] = DEFAULT_FERMI3D_GRID
+    grid3d_explicit: bool = False
+    refine: tuple[int, int, int] = (0, 0, 0)
+    shell_window: float = DEFAULT_SHELL_WINDOW
     elev: float | None = None
     azim: float | None = None
     bxsf: Path | None = None
@@ -402,21 +408,32 @@ def _add_fermi3d_subparser(subparsers: argparse._SubParsersAction) -> None:
             "3D k-grid, optionally export to XCrySDen .bxsf, and render with Matplotlib 3D."
         ),
     )
-    source_group = fermi3d_parser.add_mutually_exclusive_group(required=True)
-    source_group.add_argument(
+    fermi3d_parser.add_argument(
         "--hr",
         type=Path,
         default=None,
-        help="Path to Wannier90 seedname_hr.dat file.",
+        help="Path to Wannier90 seedname_hr.dat file (may be combined with --in-bxsf for consistency checks / --refine).",
     )
-    source_group.add_argument(
+    fermi3d_parser.add_argument(
         "--in-bxsf",
         "--input-bxsf",
         type=Path,
         default=None,
         dest="input_bxsf",
         metavar="FILE",
-        help="Load a precomputed XCrySDen/Wannier90 .bxsf file instead of diagonalizing H(k).",
+        help="Load a precomputed XCrySDen/Wannier90 .bxsf file (verified against --hr / --nk / .wout when also supplied).",
+    )
+    fermi3d_parser.add_argument(
+        "--in-fs",
+        "--input-fs",
+        type=Path,
+        default=None,
+        dest="input_fs",
+        metavar="FILE",
+        help=(
+            "Load a saved sparse refined Fermi3DShell (.npz) file instead of diagonalizing H(k). "
+            "Requires a matching Fermi energy (-f or .wout) and passes physical system consistency checks."
+        ),
     )
     fermi3d_parser.add_argument(
         "--nk",
@@ -427,8 +444,31 @@ def _add_fermi3d_subparser(subparsers: argparse._SubParsersAction) -> None:
         dest="grid3d",
         metavar="N",
         help=(
-            f"3D k-mesh resolution: one int N (N x N x N) or three ints NX NY NZ "
+            f"3D coarse k-mesh resolution: one int N (N x N x N) or three ints NX NY NZ "
             f"(default: {DEFAULT_FERMI3D_GRID[0]} x {DEFAULT_FERMI3D_GRID[1]} x {DEFAULT_FERMI3D_GRID[2]})."
+        ),
+    )
+    fermi3d_parser.add_argument(
+        "--refine",
+        nargs="+",
+        type=int,
+        default=[0],
+        dest="refine",
+        metavar="N",
+        help=(
+            "Sparse active-voxel refinement factor around E_F: 0 disables refinement (default), "
+            "1 builds a sparse voxel shell at the coarse grid resolution, and N > 1 (or SX SY SZ) "
+            "subdivides only active voxels around E_F."
+        ),
+    )
+    fermi3d_parser.add_argument(
+        "--shell-window",
+        type=float,
+        default=DEFAULT_SHELL_WINDOW,
+        dest="shell_window",
+        help=(
+            f"Energy half-window in eV around E_F used to select active coarse voxels when "
+            f"--refine >= 1 (default: {DEFAULT_SHELL_WINDOW} eV)."
         ),
     )
     fermi3d_parser.add_argument(
@@ -480,7 +520,16 @@ def _add_fermi3d_subparser(subparsers: argparse._SubParsersAction) -> None:
         type=Path,
         default=None,
         metavar="FILE",
-        help="Export the 3D band grid to an XCrySDen / Wannier90 .bxsf file.",
+        help="Export the coarse 3D band grid to an XCrySDen / Wannier90 .bxsf file.",
+    )
+    fermi3d_parser.add_argument(
+        "--out-fs",
+        "--save-fs",
+        type=Path,
+        default=None,
+        dest="out_fs",
+        metavar="FILE",
+        help="Save the sparse refined Fermi3DShell (--refine >= 1) to a compressed .npz file.",
     )
     fermi3d_parser.add_argument(
         "--all-bands",
@@ -553,21 +602,20 @@ def _add_response1d_subparser(
             "directly from a precomputed .bxsf file (--in-bxsf)."
         ),
     )
-    source_group = parser.add_mutually_exclusive_group(required=True)
-    source_group.add_argument(
+    parser.add_argument(
         "--hr",
         type=Path,
         default=None,
-        help="Path to Wannier90 seedname_hr.dat file (computes 3D energy mesh on --nk).",
+        help="Path to Wannier90 seedname_hr.dat file (may be combined with --in-bxsf for consistency verification).",
     )
-    source_group.add_argument(
+    parser.add_argument(
         "--in-bxsf",
         "--input-bxsf",
         type=Path,
         default=None,
         dest="input_bxsf",
         metavar="FILE",
-        help="Load a precomputed .bxsf 3D band grid instead of diagonalizing H(k).",
+        help="Load a precomputed .bxsf 3D band grid instead of diagonalizing H(k) (verified against --hr when also supplied).",
     )
     parser.add_argument(
         "-k",
@@ -732,21 +780,20 @@ def _add_response2d_subparser(
             "the 3D k-mesh and the 2D q-plane."
         ),
     )
-    source_group = parser.add_mutually_exclusive_group(required=True)
-    source_group.add_argument(
+    parser.add_argument(
         "--hr",
         type=Path,
         default=None,
-        help="Path to Wannier90 seedname_hr.dat file (computes 3D energy mesh on --nk).",
+        help="Path to Wannier90 seedname_hr.dat file (may be combined with --in-bxsf for consistency verification).",
     )
-    source_group.add_argument(
+    parser.add_argument(
         "--in-bxsf",
         "--input-bxsf",
         type=Path,
         default=None,
         dest="input_bxsf",
         metavar="FILE",
-        help="Load a precomputed .bxsf 3D band grid instead of diagonalizing H(k).",
+        help="Load a precomputed .bxsf 3D band grid instead of diagonalizing H(k) (verified against --hr when also supplied).",
     )
     plane_group = parser.add_mutually_exclusive_group(required=False)
     plane_group.add_argument(
@@ -1059,6 +1106,9 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
         )
 
     if command == "fermi3D":
+        if ns.hr is None and ns.input_bxsf is None and ns.input_fs is None:
+            parser.error("One of --hr, --in-bxsf/--input-bxsf, or --in-fs/--input-fs is required.")
+        grid3d_explicit = ns.grid3d is not None
         if ns.grid3d is None:
             grid3d = DEFAULT_FERMI3D_GRID
         elif len(ns.grid3d) == 1:
@@ -1068,6 +1118,16 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
             grid3d = (int(ns.grid3d[0]), int(ns.grid3d[1]), int(ns.grid3d[2]))
         else:
             parser.error("--nk / --grid expects 1 or 3 integers (N or NX NY NZ).")
+
+        if ns.refine is None or len(ns.refine) == 0:
+            refine_3d = (0, 0, 0)
+        elif len(ns.refine) == 1:
+            r = int(ns.refine[0])
+            refine_3d = (r, r, r)
+        elif len(ns.refine) == 3:
+            refine_3d = (int(ns.refine[0]), int(ns.refine[1]), int(ns.refine[2]))
+        else:
+            parser.error("--refine expects 1 or 3 integers (N or SX SY SZ).")
 
         return ParsedCLIArgs(
             command="fermi3D",
@@ -1079,7 +1139,12 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
             no_code=no_code,
             hr=ns.hr,
             input_bxsf=ns.input_bxsf,
+            input_fs=ns.input_fs,
+            out_fs=ns.out_fs,
             grid3d=grid3d,
+            grid3d_explicit=grid3d_explicit,
+            refine=refine_3d,
+            shell_window=float(ns.shell_window),
             gamma_centered=bool(ns.gamma),
             bz=bool(ns.bz),
             fermi_raw=ns.fermi_energy,
@@ -1099,6 +1164,9 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
         )
 
     if command in ("nesting1D", "lindhard1D"):
+        if ns.hr is None and ns.input_bxsf is None:
+            parser.error("One of --hr or --in-bxsf/--input-bxsf is required.")
+        grid3d_explicit = ns.grid3d is not None
         if ns.grid3d is None:
             grid3d = DEFAULT_FERMI3D_GRID
         elif len(ns.grid3d) == 1:
@@ -1135,6 +1203,7 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
             kpath_raw=qpath_raw,
             num_ticks=ns.num_ticks,
             grid3d=grid3d,
+            grid3d_explicit=grid3d_explicit,
             fermi_raw=ns.fermi_energy,
             smearing=smearing,
             eta=float(getattr(ns, "eta", DEFAULT_LINDHARD_ETA)),
@@ -1147,6 +1216,8 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
         )
 
     if command in ("nesting2D", "nesting2d", "lindhard2D", "lindhard2d"):
+        if ns.hr is None and ns.input_bxsf is None:
+            parser.error("One of --hr or --in-bxsf/--input-bxsf is required.")
         canonical_cmd = "nesting2D" if command.lower() == "nesting2d" else "lindhard2D"
         fixed_axis_q: FixedAxis
         fixed_value_q: float
@@ -1168,6 +1239,7 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
         else:
             parser.error("--nq / --qgrid expects 1 or 2 integers (N or NQX NQY).")
 
+        grid3d_explicit = ns.grid3d is not None
         if ns.grid3d is None:
             grid3d = DEFAULT_FERMI3D_GRID
         elif len(ns.grid3d) == 1:
@@ -1201,6 +1273,7 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
             bz=bool(ns.bz),
             qgrid=qgrid,
             grid3d=grid3d,
+            grid3d_explicit=grid3d_explicit,
             fermi_raw=ns.fermi_energy,
             smearing=smearing,
             eta=float(getattr(ns, "eta", DEFAULT_LINDHARD_ETA)),
@@ -1438,16 +1511,21 @@ def build_fermi3d_config(
     fermi_energy: float | None,
 ) -> Fermi3DConfig:
     """Construct a validated :class:`Fermi3DConfig` from :class:`ParsedCLIArgs`."""
-    if args.hr is None and args.input_bxsf is None:
+    if args.hr is None and args.input_bxsf is None and args.input_fs is None:
         raise Fermi3DError(
-            "One of --hr (_hr.dat) or --in-bxsf (.bxsf) must be provided for fermi3D."
+            "One of --hr (_hr.dat), --in-bxsf (.bxsf), or --in-fs (.npz) "
+            "must be provided for fermi3D."
         )
     return Fermi3DConfig(
         wout=wout,
         spin_metadata=spin_meta,
         hr_path=args.hr,
         input_bxsf_path=args.input_bxsf,
+        input_fs_path=args.input_fs,
         grid=args.grid3d,
+        grid_explicit=args.grid3d_explicit,
+        refine=args.refine,
+        shell_window=args.shell_window,
         gamma_centered=args.gamma_centered,
         bz=args.bz,
         fermi_energy=fermi_energy,
@@ -1459,6 +1537,7 @@ def build_fermi3d_config(
         azim=args.azim,
         savefig=args.savefig,
         bxsf_path=args.bxsf,
+        out_fs_path=args.out_fs,
         all_bands=args.all_bands,
         no_plot=args.no_plot,
         tr_symm=args.tr_symm,
@@ -1492,6 +1571,7 @@ def build_response1d_config(
         qpath_raw=args.kpath_raw,
         num_ticks=args.num_ticks,
         grid=args.grid3d,
+        grid_explicit=args.grid3d_explicit,
         fermi_energy=fermi_energy,
         smearing=args.smearing,
         eta=args.eta,
@@ -1534,6 +1614,7 @@ def build_response2d_config(
         bz=args.bz,
         qgrid=args.qgrid,
         grid=args.grid3d,
+        grid_explicit=args.grid3d_explicit,
         fermi_energy=fermi_energy,
         smearing=args.smearing,
         eta=args.eta,
