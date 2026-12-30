@@ -153,6 +153,22 @@ if TYPE_CHECKING:
         TRDetectionResult,
         detect_time_reversal,
     )
+    from qm_wannier.volumetric import (
+        ANG_TO_BOHR,
+        AtomMode,
+        CubeData,
+        CubeUnits,
+        CubeWriter,
+        GridAtom,
+        SupercellAtomExpander,
+        ValueMode,
+        VolumetricError,
+        XsfData,
+        XsfReader,
+        XsfToCubeConverter,
+        atomic_number_to_element,
+        element_to_atomic_number,
+    )
 
 _IO_EXPORTS = {
     "BOHR_TO_ANG",
@@ -309,6 +325,23 @@ _SYMMETRY_EXPORTS = {
     "detect_time_reversal",
 }
 
+_VOLUMETRIC_EXPORTS = {
+    "ANG_TO_BOHR",
+    "AtomMode",
+    "CubeData",
+    "CubeUnits",
+    "CubeWriter",
+    "GridAtom",
+    "SupercellAtomExpander",
+    "ValueMode",
+    "VolumetricError",
+    "XsfData",
+    "XsfReader",
+    "XsfToCubeConverter",
+    "atomic_number_to_element",
+    "element_to_atomic_number",
+}
+
 __all__ = sorted(
     _IO_EXPORTS
     | _BANDS_EXPORTS
@@ -317,6 +350,7 @@ __all__ = sorted(
     | _RESPONSE_EXPORTS
     | _CLI_EXPORTS
     | _SYMMETRY_EXPORTS
+    | _VOLUMETRIC_EXPORTS
 )
 
 
@@ -349,6 +383,10 @@ def __getattr__(name: str) -> Any:
         from qm_wannier import symmetry as _sym
 
         return getattr(_sym, name)
+    if name in _VOLUMETRIC_EXPORTS:
+        from qm_wannier import volumetric as _vol
+
+        return getattr(_vol, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

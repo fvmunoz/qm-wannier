@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Convert real-space XCrySDen ``.xsf`` files (e.g. Wannier90 orbitals) to Gaussian ``.cube`` format.
+
+Delegates parsing, supercell atom expansion, conversion, and writing to reusable
+classes in :mod:`qm_wannier.volumetric` (:class:`XsfReader`,
+:class:`SupercellAtomExpander`, :class:`XsfToCubeConverter`, and :class:`CubeWriter`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# Allow running directly from the repository without prior `pip install -e .`.
+try:
+    import qm_wannier  # noqa: F401
+except ImportError:
+    _SRC_DIR = _REPO_ROOT / "src"
+    if _SRC_DIR.is_dir():
+        sys.path.insert(0, str(_SRC_DIR))
+
+from qm_wannier.io import add_verbosity_args, configure_logging, verbosity_from_args
+from qm_wannier.volumetric import (
+    CubeWriter,
+    SupercellAtomExpander,
+    VolumetricError,
+    XsfReader,
+    XsfToCubeConverter,
+)
+
+__all__ = ["build_arg_parser", "main"]
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build the ``argparse`` CLI parser for ``xsf2cube``."""
+    parser = argparse.ArgumentParser(
+        prog="xsf2cube",
+        description=(
+            "Convert XCrySDen real-space .xsf files (e.g. Wannier90 wannier90_NNNNN.xsf) "
+            "into standard Gaussian .cube volumetric files."
+        ),
+    )
+    parser.add_argument(
+        "inputs",
+        nargs="+",
+        type=Path,
+        metavar="XSF",
+        help="Input .xsf file(s) to convert (e.g. wannier90_00024.xsf or wannier90_*.xsf).",
+    )
+    out_group = parser.add_mutually_exclusive_group(required=False)
+    out_group.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=None,
+        metavar="CUBE",
+        help=(
+            "Explicit output .cube file path (only valid when converting a single input; "
+            "defaults to <input_stem>.cube in the same directory)."
+        ),
+    )
+    out_group.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="Directory where converted <input_stem>.cube file(s) will be written.",
+    )
+    parser.add_argument(
+        "--atoms",
+        choices=("box", "prim"),
+        default="box",
+        help=(
+            "Which atoms to write into the .cube header: 'box' (default) replicates "
+            "primitive-cell crystal atoms to fill the Wannier datagrid box; "
+            "'prim' keeps only the original atoms listed in .xsf."
+        ),
+    )
+    parser.add_argument(
+        "--padding",
+        type=float,
+        default=0.0,
+        metavar="ANG",
+        help="Extra Cartesian padding in Angstrom around the volumetric box when --atoms box (default: 0.0).",
+    )
+    parser.add_argument(
+        "--units",
+        choices=("bohr", "angstrom"),
+        default="bohr",
+        help=(
+            "Output .cube coordinate units: 'bohr' (default, standard Gaussian .cube with "
+            "positive grid counts) or 'angstrom' (negative grid counts)."
+        ),
+    )
+    parser.add_argument(
+        "--square",
+        action="store_true",
+        help="Write squared density |psi(r)|^2 instead of raw wavefunction amplitude psi(r).",
+    )
+    parser.add_argument(
+        "--grid-index",
+        type=int,
+        default=0,
+        metavar="IDX",
+        help="0-based index of the DATAGRID_3D block to convert in multi-grid .xsf files (default: 0).",
+    )
+    add_verbosity_args(parser)
+    return parser
+
+
+def _resolve_output_path(
+    input_path: Path,
+    *,
+    explicit_output: Path | None,
+    out_dir: Path | None,
+) -> Path:
+    if explicit_output is not None:
+        return explicit_output
+    target_name = input_path.with_suffix(".cube").name
+    if out_dir is not None:
+        return out_dir / target_name
+    return input_path.with_suffix(".cube")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point returning POSIX exit codes (0 on success, 1 on error)."""
+    parser = build_arg_parser()
+    ns = parser.parse_args(argv)
+
+    if ns.output is not None and len(ns.inputs) > 1:
+        parser.error("-o/--output can only be used with a single input .xsf file; use --out-dir for batch conversion.")
+
+    verbosity = verbosity_from_args(ns)
+    logger = configure_logging(verbosity)
+
+    reader = XsfReader(verbosity=verbosity, logger=logger)
+    expander = SupercellAtomExpander(verbosity=verbosity, logger=logger)
+    converter = XsfToCubeConverter(atom_expander=expander, verbosity=verbosity, logger=logger)
+    writer = CubeWriter(verbosity=verbosity, logger=logger)
+
+    value_mode = "square" if ns.square else "raw"
+
+    try:
+        for in_path in ns.inputs:
+            out_path = _resolve_output_path(
+                in_path,
+                explicit_output=ns.output,
+                out_dir=ns.out_dir,
+            )
+            xsf_data = reader.read_file(in_path, grid_index=ns.grid_index)
+            cube_data = converter.convert(
+                xsf_data,
+                atoms_mode=ns.atoms,
+                padding_ang=ns.padding,
+                units=ns.units,
+                value_mode=value_mode,
+            )
+            writer.write_file(cube_data, out_path)
+    except (VolumetricError, OSError) as exc:
+        logger.error("%s", exc)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
