@@ -248,12 +248,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             wf_resp = Response1DWorkflow(config, logger=logger)
             result = wf_resp.run()
+            if config.out_fs_path is not None:
+                wf_resp.save_shell(config.out_fs_path)
             if not args.no_code:
                 write_workflow_script(
                     args.command,  # type: ignore[arg-type]
                     wout=wout_for_script,
                     hr_path=config.hr_path,
                     input_bxsf_path=config.input_bxsf_path,
+                    input_fs_path=config.input_fs_path,
+                    out_fs_path=config.out_fs_path,
                     fermi_input=args.fermi_raw,
                     fermi_energy=result.fermi_energy,
                     fermi_energy_known=True,
@@ -268,7 +272,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                         if config.num_ticks is not None
                         else DEFAULT_NUM_TICKS
                     ),
-                    grid3d=result.grid,
+                    grid3d=(
+                        result.coarse_grid
+                        if result.coarse_grid is not None
+                        else result.grid
+                    ),
+                    refine=config.refine_tuple,
+                    shell_window=config.shell_window,
+                    weighting=config.weighting,
                     tr_symm=config.tr_symm,
                     use_sym=config.use_sym,
                     smearing=result.smearing,
@@ -286,12 +297,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             wf_resp2d = Response2DWorkflow(config, logger=logger)
             result = wf_resp2d.run()
+            if config.out_fs_path is not None:
+                wf_resp2d.save_shell(config.out_fs_path)
             if not args.no_code:
                 write_workflow_script(
                     args.command,  # type: ignore[arg-type]
                     wout=wout_for_script,
                     hr_path=config.hr_path,
                     input_bxsf_path=config.input_bxsf_path,
+                    input_fs_path=config.input_fs_path,
+                    out_fs_path=config.out_fs_path,
                     fermi_input=args.fermi_raw,
                     fermi_energy=result.fermi_energy,
                     fermi_energy_known=True,
@@ -305,7 +320,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                     gamma_centered=config.gamma_centered,
                     bz=config.bz,
                     qgrid=result.qgrid,
-                    grid3d=result.kgrid,
+                    grid3d=(
+                        result.coarse_grid
+                        if result.coarse_grid is not None
+                        else result.kgrid
+                    ),
+                    refine=config.refine_tuple,
+                    shell_window=config.shell_window,
+                    weighting=config.weighting,
                     tr_symm=config.tr_symm,
                     use_sym=config.use_sym,
                     smearing=result.smearing,

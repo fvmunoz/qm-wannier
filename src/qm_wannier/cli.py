@@ -30,8 +30,10 @@ from qm_wannier.response import (
     DEFAULT_LINDHARD_ETA,
     DEFAULT_LINDHARD_SMEARING,
     DEFAULT_NESTING_SMEARING,
+    DEFAULT_NESTING_WEIGHTING,
     DEFAULT_RESPONSE2D_QGRID,
     KB_EV_PER_K,
+    NestingWeighting,
     Response1DConfig,
     Response2DConfig,
     ResponseError,
@@ -114,6 +116,7 @@ class ParsedCLIArgs:
     y_limits: tuple[float, float] | None = None
     qgrid: tuple[int, int] = DEFAULT_RESPONSE2D_QGRID
     vmax: float | None = None
+    weighting: NestingWeighting = DEFAULT_NESTING_WEIGHTING
 
 
 # ---------------------------------------------------------------------------
@@ -617,6 +620,62 @@ def _add_response1d_subparser(
         metavar="FILE",
         help="Load a precomputed .bxsf 3D band grid instead of diagonalizing H(k) (verified against --hr when also supplied).",
     )
+    if is_nesting:
+        parser.add_argument(
+            "--in-fs",
+            "--input-fs",
+            type=Path,
+            default=None,
+            dest="input_fs",
+            metavar="FILE",
+            help=(
+                "Load a saved sparse Fermi3DShell (.npz) file directly for 3D-FFT nesting "
+                "(requires a matching Fermi energy via -f or .wout)."
+            ),
+        )
+        parser.add_argument(
+            "--out-fs",
+            "--save-fs",
+            type=Path,
+            default=None,
+            dest="out_fs",
+            metavar="FILE",
+            help="Save the sparse Fermi3DShell (--refine >= 1 or --weighting geometric) to a compressed .npz file.",
+        )
+        parser.add_argument(
+            "--refine",
+            nargs="+",
+            type=int,
+            default=[0],
+            dest="refine",
+            metavar="N",
+            help=(
+                "Sparse active-voxel refinement factor around E_F for 3D-FFT nesting: "
+                "0 uses the coarse grid (default), 1 wraps the coarse grid as a sparse shell, "
+                "and N > 1 (or SX SY SZ) subdivides active coarse voxels using --hr."
+            ),
+        )
+        parser.add_argument(
+            "--shell-window",
+            type=float,
+            default=DEFAULT_SHELL_WINDOW,
+            dest="shell_window",
+            help=(
+                f"Energy half-window in eV around E_F used to select active coarse voxels when "
+                f"--refine >= 1 (default: {DEFAULT_SHELL_WINDOW} eV)."
+            ),
+        )
+        parser.add_argument(
+            "--weighting",
+            "--nesting-mode",
+            choices=("gaussian", "geometric"),
+            default=DEFAULT_NESTING_WEIGHTING,
+            dest="weighting",
+            help=(
+                "Fermi-surface nesting weighting: 'gaussian' (default, broadened by --smearing) "
+                "or 'geometric' (exact sigma -> 0 Marching Tetrahedra dS/|grad E| via 3D FFT)."
+            ),
+        )
     parser.add_argument(
         "-k",
         "--qpath",
@@ -795,6 +854,62 @@ def _add_response2d_subparser(
         metavar="FILE",
         help="Load a precomputed .bxsf 3D band grid instead of diagonalizing H(k) (verified against --hr when also supplied).",
     )
+    if is_nesting:
+        parser.add_argument(
+            "--in-fs",
+            "--input-fs",
+            type=Path,
+            default=None,
+            dest="input_fs",
+            metavar="FILE",
+            help=(
+                "Load a saved sparse Fermi3DShell (.npz) file directly for 3D-FFT nesting "
+                "(requires a matching Fermi energy via -f or .wout)."
+            ),
+        )
+        parser.add_argument(
+            "--out-fs",
+            "--save-fs",
+            type=Path,
+            default=None,
+            dest="out_fs",
+            metavar="FILE",
+            help="Save the sparse Fermi3DShell (--refine >= 1 or --weighting geometric) to a compressed .npz file.",
+        )
+        parser.add_argument(
+            "--refine",
+            nargs="+",
+            type=int,
+            default=[0],
+            dest="refine",
+            metavar="N",
+            help=(
+                "Sparse active-voxel refinement factor around E_F for 3D-FFT nesting: "
+                "0 uses the coarse grid (default), 1 wraps the coarse grid as a sparse shell, "
+                "and N > 1 (or SX SY SZ) subdivides active coarse voxels using --hr."
+            ),
+        )
+        parser.add_argument(
+            "--shell-window",
+            type=float,
+            default=DEFAULT_SHELL_WINDOW,
+            dest="shell_window",
+            help=(
+                f"Energy half-window in eV around E_F used to select active coarse voxels when "
+                f"--refine >= 1 (default: {DEFAULT_SHELL_WINDOW} eV)."
+            ),
+        )
+        parser.add_argument(
+            "--weighting",
+            "--nesting-mode",
+            choices=("gaussian", "geometric"),
+            default=DEFAULT_NESTING_WEIGHTING,
+            dest="weighting",
+            help=(
+                "Fermi-surface nesting weighting: 'gaussian' (default, broadened by --smearing) "
+                "or 'geometric' (exact sigma -> 0 Marching Tetrahedra dS/|grad E| via 3D FFT)."
+            ),
+        )
     plane_group = parser.add_mutually_exclusive_group(required=False)
     plane_group.add_argument(
         "--qx",
@@ -1164,7 +1279,11 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
         )
 
     if command in ("nesting1D", "lindhard1D"):
-        if ns.hr is None and ns.input_bxsf is None:
+        input_fs_1d = getattr(ns, "input_fs", None)
+        out_fs_1d = getattr(ns, "out_fs", None)
+        if ns.hr is None and ns.input_bxsf is None and input_fs_1d is None:
+            if command == "nesting1D":
+                parser.error("One of --hr, --in-bxsf/--input-bxsf, or --in-fs/--input-fs is required.")
             parser.error("One of --hr or --in-bxsf/--input-bxsf is required.")
         grid3d_explicit = ns.grid3d is not None
         if ns.grid3d is None:
@@ -1176,6 +1295,17 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
             grid3d = (int(ns.grid3d[0]), int(ns.grid3d[1]), int(ns.grid3d[2]))
         else:
             parser.error("--nk / --grid expects 1 or 3 integers (N or NX NY NZ).")
+
+        raw_refine_1d = getattr(ns, "refine", None)
+        if raw_refine_1d is None or len(raw_refine_1d) == 0:
+            refine_1d = (0, 0, 0)
+        elif len(raw_refine_1d) == 1:
+            r = int(raw_refine_1d[0])
+            refine_1d = (r, r, r)
+        elif len(raw_refine_1d) == 3:
+            refine_1d = (int(raw_refine_1d[0]), int(raw_refine_1d[1]), int(raw_refine_1d[2]))
+        else:
+            parser.error("--refine expects 1 or 3 integers (N or SX SY SZ).")
 
         qpath_raw = " ".join(ns.qpath) if ns.qpath is not None else None
         y_limits = (
@@ -1200,10 +1330,15 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
             no_code=no_code,
             hr=ns.hr,
             input_bxsf=ns.input_bxsf,
+            input_fs=input_fs_1d,
+            out_fs=out_fs_1d,
             kpath_raw=qpath_raw,
             num_ticks=ns.num_ticks,
             grid3d=grid3d,
             grid3d_explicit=grid3d_explicit,
+            refine=refine_1d,
+            shell_window=float(getattr(ns, "shell_window", DEFAULT_SHELL_WINDOW)),
+            weighting=getattr(ns, "weighting", DEFAULT_NESTING_WEIGHTING),
             fermi_raw=ns.fermi_energy,
             smearing=smearing,
             eta=float(getattr(ns, "eta", DEFAULT_LINDHARD_ETA)),
@@ -1216,9 +1351,13 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
         )
 
     if command in ("nesting2D", "nesting2d", "lindhard2D", "lindhard2d"):
-        if ns.hr is None and ns.input_bxsf is None:
-            parser.error("One of --hr or --in-bxsf/--input-bxsf is required.")
         canonical_cmd = "nesting2D" if command.lower() == "nesting2d" else "lindhard2D"
+        input_fs_2d = getattr(ns, "input_fs", None)
+        out_fs_2d = getattr(ns, "out_fs", None)
+        if ns.hr is None and ns.input_bxsf is None and input_fs_2d is None:
+            if canonical_cmd == "nesting2D":
+                parser.error("One of --hr, --in-bxsf/--input-bxsf, or --in-fs/--input-fs is required.")
+            parser.error("One of --hr or --in-bxsf/--input-bxsf is required.")
         fixed_axis_q: FixedAxis
         fixed_value_q: float
         if ns.qx is not None:
@@ -1250,6 +1389,17 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
         else:
             parser.error("--nk / --grid expects 1 or 3 integers (N or NX NY NZ).")
 
+        raw_refine_2d = getattr(ns, "refine", None)
+        if raw_refine_2d is None or len(raw_refine_2d) == 0:
+            refine_2d = (0, 0, 0)
+        elif len(raw_refine_2d) == 1:
+            r = int(raw_refine_2d[0])
+            refine_2d = (r, r, r)
+        elif len(raw_refine_2d) == 3:
+            refine_2d = (int(raw_refine_2d[0]), int(raw_refine_2d[1]), int(raw_refine_2d[2]))
+        else:
+            parser.error("--refine expects 1 or 3 integers (N or SX SY SZ).")
+
         smearing = ns.smearing
         temp = getattr(ns, "temperature", None)
         if temp is not None:
@@ -1267,6 +1417,8 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
             no_code=no_code,
             hr=ns.hr,
             input_bxsf=ns.input_bxsf,
+            input_fs=input_fs_2d,
+            out_fs=out_fs_2d,
             fixed_axis=fixed_axis_q,
             fixed_value=fixed_value_q,
             gamma_centered=bool(ns.gamma),
@@ -1274,6 +1426,9 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
             qgrid=qgrid,
             grid3d=grid3d,
             grid3d_explicit=grid3d_explicit,
+            refine=refine_2d,
+            shell_window=float(getattr(ns, "shell_window", DEFAULT_SHELL_WINDOW)),
+            weighting=getattr(ns, "weighting", DEFAULT_NESTING_WEIGHTING),
             fermi_raw=ns.fermi_energy,
             smearing=smearing,
             eta=float(getattr(ns, "eta", DEFAULT_LINDHARD_ETA)),
@@ -1568,10 +1723,15 @@ def build_response1d_config(
         spin_metadata=spin_meta,
         hr_path=args.hr,
         input_bxsf_path=args.input_bxsf,
+        input_fs_path=args.input_fs if mode == "nesting" else None,
+        out_fs_path=args.out_fs if mode == "nesting" else None,
         qpath_raw=args.kpath_raw,
         num_ticks=args.num_ticks,
         grid=args.grid3d,
         grid_explicit=args.grid3d_explicit,
+        refine=args.refine if mode == "nesting" else (0, 0, 0),
+        shell_window=args.shell_window,
+        weighting=args.weighting if mode == "nesting" else DEFAULT_NESTING_WEIGHTING,
         fermi_energy=fermi_energy,
         smearing=args.smearing,
         eta=args.eta,
@@ -1608,6 +1768,8 @@ def build_response2d_config(
         spin_metadata=spin_meta,
         hr_path=args.hr,
         input_bxsf_path=args.input_bxsf,
+        input_fs_path=args.input_fs if mode == "nesting" else None,
+        out_fs_path=args.out_fs if mode == "nesting" else None,
         fixed_axis=args.fixed_axis,
         fixed_value=args.fixed_value,
         gamma_centered=args.gamma_centered,
@@ -1615,6 +1777,9 @@ def build_response2d_config(
         qgrid=args.qgrid,
         grid=args.grid3d,
         grid_explicit=args.grid3d_explicit,
+        refine=args.refine if mode == "nesting" else (0, 0, 0),
+        shell_window=args.shell_window,
+        weighting=args.weighting if mode == "nesting" else DEFAULT_NESTING_WEIGHTING,
         fermi_energy=fermi_energy,
         smearing=args.smearing,
         eta=args.eta,

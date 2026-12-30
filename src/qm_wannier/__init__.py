@@ -84,12 +84,14 @@ if TYPE_CHECKING:
         DEFAULT_LINDHARD_ETA,
         DEFAULT_LINDHARD_SMEARING,
         DEFAULT_NESTING_SMEARING,
+        DEFAULT_NESTING_WEIGHTING,
         DEFAULT_RESPONSE2D_QGRID,
         KB_EV_PER_K,
         Lindhard1DWorkflow,
         Lindhard2DWorkflow,
         Nesting1DWorkflow,
         Nesting2DWorkflow,
+        NestingWeighting,
         Response1DConfig,
         Response1DResult,
         Response1DWorkflow,
@@ -101,6 +103,8 @@ if TYPE_CHECKING:
         ResponseMode,
         compute_lindhard_1d,
         compute_nesting_1d,
+        compute_nesting_from_shell,
+        compute_nesting_grid_from_shell,
     )
     from qm_wannier.io import (
         BOHR_TO_ANG,
@@ -261,12 +265,14 @@ _RESPONSE_EXPORTS = {
     "DEFAULT_LINDHARD_ETA",
     "DEFAULT_LINDHARD_SMEARING",
     "DEFAULT_NESTING_SMEARING",
+    "DEFAULT_NESTING_WEIGHTING",
     "DEFAULT_RESPONSE2D_QGRID",
     "KB_EV_PER_K",
     "Lindhard1DWorkflow",
     "Lindhard2DWorkflow",
     "Nesting1DWorkflow",
     "Nesting2DWorkflow",
+    "NestingWeighting",
     "Response1DConfig",
     "Response1DResult",
     "Response1DWorkflow",
@@ -278,6 +284,8 @@ _RESPONSE_EXPORTS = {
     "ResponseMode",
     "compute_lindhard_1d",
     "compute_nesting_1d",
+    "compute_nesting_from_shell",
+    "compute_nesting_grid_from_shell",
 }
 
 _CLI_EXPORTS = {

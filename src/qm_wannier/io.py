@@ -2429,6 +2429,7 @@ def render_workflow_script(
     y_limits: tuple[float, float] | None = None,
     qgrid: tuple[int, int] = (51, 51),
     vmax: float | None = None,
+    weighting: str = "gaussian",
     # shared plotting options
     wf: Sequence[int] | None = None,
     colormap: str = "viridis",
@@ -2710,44 +2711,61 @@ wf_f3d.run(
             "#   ax.set_ylim(0.0, None)\n"
             "#   fig.set_size_inches(7.5, 4.8)\n"
         )
+        extra_cfg_lines = (
+            f"    input_fs_path={in_fs_lit},\n"
+            if is_nesting
+            else ""
+        )
+        refine_lit = repr((int(refine[0]), int(refine[1]), int(refine[2])))
         extra_run_lines = (
-            ""
+            (
+                f"    refine={refine_lit},  # (0, 0, 0) = coarse grid; (N, N, N) with N >= 1 = sparse shell + 3D FFT\n"
+                f"    shell_window={float(shell_window)!r},  # Energy half-window (eV) around E_F for active voxels\n"
+                f"    weighting={weighting!r},  # 'gaussian' (broadened by smearing) or 'geometric' (exact sigma -> 0 MT)\n"
+            )
             if is_nesting
             else (
                 f"    eta={float(eta)!r},  # Optional Lorentzian broadening eta in eV (0.0 = exact static limit)\n"
                 f"    energy_window={energy_window!r},  # Optional +/- ewin (eV) band cutoff around E_F; None = all bands\n"
             )
         )
+        save_fs_block = ""
+        if is_nesting and out_fs_path is not None:
+            save_fs_block = f"\n# Save the sparse refined Fermi3DShell to compressed .npz\n{wf_var}.save_shell({str(out_fs_path)!r})\n"
         smear_comment = (
-            "Gaussian delta-function broadening sigma in eV"
+            "Gaussian delta-function broadening sigma in eV (ignored for weighting='geometric')"
             if is_nesting
             else "Fermi-Dirac thermal smearing k_B*T in eV (0.025 eV ~ 290 K)"
         )
-        workflow_block = f"""# 3. Configure the 1D response calculation (--hr tight-binding or --in-bxsf precomputed grid)
+        smear_run_line = (
+            ""
+            if (is_nesting and weighting == "geometric")
+            else f"    smearing={float(smearing)!r},  # {smear_comment}\n"
+        )
+        workflow_block = f"""# 3. Configure the 1D response calculation (--hr, --in-bxsf, or --in-fs for nesting)
 config = Response1DConfig(
     mode={mode_str!r},
     wout=wout,
     spin_metadata=spin_meta,
     hr_path={hr_lit},
     input_bxsf_path={in_bxsf_lit},
-    fermi_energy=fermi_energy,
+{extra_cfg_lines}    fermi_energy=fermi_energy,
     divide_by_degeneracy={divide_by_degeneracy!r},
     verbosity={int(verbosity)!r},
 )
 
 # 4. Compute the 1D response along the high-symmetry q-path
-#    (The 3D Fermi surface is computed/loaded once and cached on `{wf_var}.fermi3d_result`.)
+#    (The 3D Fermi surface / shell & 3D FFT grid are cached on `{wf_var}` for fast re-runs.)
 {wf_var} = {wf_cls}(config, logger=logger)
 {wf_var}.run(
     qpath={kpath!r},  # High-symmetry q-path; separate disconnected segments with spaces
     num_ticks={int(num_ticks)!r},  # q-points along the reference leg
     fermi_energy={float(fermi_energy)!r},  # {fermi_comment}
-    smearing={float(smearing)!r},  # {smear_comment}
-{extra_run_lines}    grid={grid3d_lit},  # 3D k-mesh used when computing from hr_path (ignored with input_bxsf_path)
+{smear_run_line}{extra_run_lines}    grid={grid3d_lit},  # Coarse 3D k-mesh used when computing from hr_path
     tr_symm={tr_symm!r},  # None = auto-detect time-reversal symmetry; True/False to override
     use_sym={bool(use_sym)!r},  # True = apply easy spglib crystal symmetries; False = --no-sym
 )
-
+{save_fs_block}
 # 5. Build the 1D response plot (reuses BandStructurePlotter; returns Matplotlib `fig, ax`)
 fig, ax = {wf_var}.plot(
     y_limits={ylim_lit},  # Optional (ymin, ymax); None = auto-scaled
@@ -2772,9 +2790,9 @@ fig, ax = {wf_var}.plot(
         )
         intro_comment = (
             f"# This standalone Python script reproduces your {qty_desc}\n"
-            "# using `qm_wannier` as a library. Both the 3D k-mesh (cached on\n"
-            f"# `{wf_var}.fermi3d_result`) and the 2D q-plane use symmetry reduction.\n"
-            f"# You can adjust `vmax` or `colormap` in `{wf_var}.plot(...)` without re-computing.\n"
+            "# using `qm_wannier` as a library. Both the 3D k-mesh / sparse shell and\n"
+            f"# 3D FFT grid are cached on `{wf_var}`, so sweeping planes, `vmax`, or `colormap`\n"
+            "# requires zero re-diagonalization.\n"
         )
         grid3d_lit = repr((int(grid3d[0]), int(grid3d[1]), int(grid3d[2])))
         qgrid_lit = repr((int(qgrid[0]), int(qgrid[1])))
@@ -2784,32 +2802,50 @@ fig, ax = {wf_var}.plot(
             f'#   ax.set_title("Custom {command}", fontsize=14)\n'
             "#   fig.set_size_inches(6.8, 6.0)\n"
         )
+        extra_cfg_lines = (
+            f"    input_fs_path={in_fs_lit},\n"
+            if is_nesting
+            else ""
+        )
+        refine_lit = repr((int(refine[0]), int(refine[1]), int(refine[2])))
         extra_run_lines = (
-            ""
+            (
+                f"    refine={refine_lit},  # (0, 0, 0) = coarse grid; (N, N, N) with N >= 1 = sparse shell + 3D FFT\n"
+                f"    shell_window={float(shell_window)!r},  # Energy half-window (eV) around E_F for active voxels\n"
+                f"    weighting={weighting!r},  # 'gaussian' (broadened by smearing) or 'geometric' (exact sigma -> 0 MT)\n"
+            )
             if is_nesting
             else (
                 f"    eta={float(eta)!r},  # Optional Lorentzian broadening eta in eV (0.0 = exact static limit)\n"
                 f"    energy_window={energy_window!r},  # Optional +/- ewin (eV) band cutoff around E_F; None = all bands\n"
             )
         )
+        save_fs_block = ""
+        if is_nesting and out_fs_path is not None:
+            save_fs_block = f"\n# Save the sparse refined Fermi3DShell to compressed .npz\n{wf_var}.save_shell({str(out_fs_path)!r})\n"
         smear_comment = (
-            "Gaussian delta-function broadening sigma in eV"
+            "Gaussian delta-function broadening sigma in eV (ignored for weighting='geometric')"
             if is_nesting
             else "Fermi-Dirac thermal smearing k_B*T in eV (0.025 eV ~ 290 K)"
         )
-        workflow_block = f"""# 3. Configure the 2D response calculation (--hr tight-binding or --in-bxsf precomputed grid)
+        smear_run_line = (
+            ""
+            if (is_nesting and weighting == "geometric")
+            else f"    smearing={float(smearing)!r},  # {smear_comment}\n"
+        )
+        workflow_block = f"""# 3. Configure the 2D response calculation (--hr, --in-bxsf, or --in-fs for nesting)
 config = Response2DConfig(
     mode={mode_str!r},
     wout=wout,
     spin_metadata=spin_meta,
     hr_path={hr_lit},
     input_bxsf_path={in_bxsf_lit},
-    fermi_energy=fermi_energy,
+{extra_cfg_lines}    fermi_energy=fermi_energy,
     divide_by_degeneracy={divide_by_degeneracy!r},
     verbosity={int(verbosity)!r},
 )
 
-# 4. Compute the 2D response map on the selected q-plane (symmetry-reduced)
+# 4. Compute the 2D response map on the selected q-plane
 {wf_var} = {wf_cls}(config, logger=logger)
 {wf_var}.run(
     fixed_axis={fixed_axis!r},  # Plane normal axis: "kx" (qx), "ky" (qy), or "kz" (qz)
@@ -2817,13 +2853,12 @@ config = Response2DConfig(
     gamma_centered={bool(gamma_centered)!r},  # True: [-0.5, 0.5]^2; False: [0, 1]^2
     bz={bool(bz)!r},  # True: clip to exact 1st Brillouin zone (Ang^-1); False: fractional box
     qgrid={qgrid_lit},  # 2D q-plane resolution (nqx, nqy)
-    grid={grid3d_lit},  # 3D k-mesh used with hr_path (ignored with input_bxsf_path)
+    grid={grid3d_lit},  # Coarse 3D k-mesh used with hr_path
     fermi_energy={float(fermi_energy)!r},  # {fermi_comment}
-    smearing={float(smearing)!r},  # {smear_comment}
-{extra_run_lines}    tr_symm={tr_symm!r},  # Overall switch for TRS / q <-> -q inversion
+{smear_run_line}{extra_run_lines}    tr_symm={tr_symm!r},  # Overall switch for TRS / q <-> -q inversion
     use_sym={bool(use_sym)!r},  # Overall switch for crystal symmetries (--no-sym disables)
 )
-
+{save_fs_block}
 # 5. Build the 2D response heatmap (vmin is always 0.0; adjust `vmax` to suppress the Gamma peak)
 fig, ax = {wf_var}.plot(
     colormap={str(colormap)!r},  # Any Matplotlib colormap (e.g. "viridis", "inferno", "plasma", "jet")
@@ -2940,6 +2975,7 @@ def write_workflow_script(
     y_limits: tuple[float, float] | None = None,
     qgrid: tuple[int, int] = (51, 51),
     vmax: float | None = None,
+    weighting: str = "gaussian",
     wf: Sequence[int] | None = None,
     colormap: str = "viridis",
     color_limits: tuple[float, float] | None = None,
@@ -2989,6 +3025,7 @@ def write_workflow_script(
         y_limits=y_limits,
         qgrid=qgrid,
         vmax=vmax,
+        weighting=weighting,
         wf=wf,
         colormap=colormap,
         color_limits=color_limits,
