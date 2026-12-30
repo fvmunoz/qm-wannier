@@ -1890,6 +1890,16 @@ def refine_fermi3d_shell(
             e_ibz, v_ibz, _ = solve_hr_bands_and_velocity(
                 hr, k_ibz_frac, lattice_vectors, keep_eigenvectors=False
             )
+            if nbands != hr.num_wann:
+                # Coarse data (e.g. crossing-only .bxsf) holds a subset of bands whose local
+                # indices 0..nbands-1 do NOT match global _hr.dat band indices 0..num_wann-1.
+                # Re-identify active global band indices directly from the diagonalized e_ibz.
+                e_min_b = np.min(e_ibz, axis=0)
+                e_max_b = np.max(e_ibz, axis=0)
+                band_indices = np.flatnonzero(
+                    (e_min_b <= ef + float(shell_window))
+                    & (e_max_b >= ef - float(shell_window))
+                ).astype(np.int64)
             energies_shell = np.ascontiguousarray(
                 sym.unpack_points(e_ibz[:, band_indices]), dtype=np.float64
             )
@@ -1903,6 +1913,14 @@ def refine_fermi3d_shell(
                 wf_indices_0based=wf_0b_tuple,
                 keep_eigenvectors=False,
             )
+            if nbands != hr.num_wann:
+                # Re-identify active global _hr.dat band indices (see note above).
+                e_min_b = np.min(e_ibz, axis=0)
+                e_max_b = np.max(e_ibz, axis=0)
+                band_indices = np.flatnonzero(
+                    (e_min_b <= ef + float(shell_window))
+                    & (e_max_b >= ef - float(shell_window))
+                ).astype(np.int64)
             energies_shell = np.ascontiguousarray(
                 sym.unpack_points(e_ibz[:, band_indices]), dtype=np.float64
             )
@@ -1954,7 +1972,7 @@ def refine_fermi3d_shell(
         n_pts,
         n_ibz_eval,
         band_indices.size,
-        nbands,
+        num_wann,
         ef,
         shell_window,
         elapsed,
